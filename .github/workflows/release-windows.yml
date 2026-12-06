@@ -1,0 +1,195 @@
+name: release-shotcut-windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional Shotcut version (for example 26.12.4). If empty, uses today's date (YY.M.D).
+        required: false
+        type: string
+      prerelease:
+        description: Mark GitHub Release as pre-release
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.set_version.outputs.version }}
+      tag: ${{ steps.set_version.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            autotools base-devel bzip2 coreutils git gzip tar xz zip
+            perl-List-MoreUtils perl-XML-Parser
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-yasm
+            mingw-w64-ucrt-x86_64-cairo
+            mingw-w64-ucrt-x86_64-eigen3
+            mingw-w64-ucrt-x86_64-dlfcn
+            mingw-w64-ucrt-x86_64-fftw
+            mingw-w64-ucrt-x86_64-gcc-fortran
+            mingw-w64-ucrt-x86_64-gettext-tools
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-ladspa-sdk
+            mingw-w64-ucrt-x86_64-lame
+            mingw-w64-ucrt-x86_64-libarchive
+            mingw-w64-ucrt-x86_64-libepoxy
+            mingw-w64-ucrt-x86_64-libexif
+            mingw-w64-ucrt-x86_64-libimagequant
+            mingw-w64-ucrt-x86_64-libsamplerate
+            mingw-w64-ucrt-x86_64-libtheora
+            mingw-w64-ucrt-x86_64-libvorbis
+            mingw-w64-ucrt-x86_64-libvpl
+            mingw-w64-ucrt-x86_64-libvpx
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-libxml2
+            mingw-w64-ucrt-x86_64-lilv
+            mingw-w64-ucrt-x86_64-llama.cpp
+            mingw-w64-ucrt-x86_64-openblas
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-potrace
+            mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-charts
+            mingw-w64-ucrt-x86_64-qt6-declarative
+            mingw-w64-ucrt-x86_64-qt6-imageformats
+            mingw-w64-ucrt-x86_64-qt6-multimedia
+            mingw-w64-ucrt-x86_64-qt6-multimedia-wmf
+            mingw-w64-ucrt-x86_64-qt6-svg
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-qt6-translations
+            mingw-w64-ucrt-x86_64-qt6-websockets
+            mingw-w64-ucrt-x86_64-rubberband
+            mingw-w64-ucrt-x86_64-sox
+            mingw-w64-ucrt-x86_64-spirv-headers
+            mingw-w64-ucrt-x86_64-svt-av1
+            mingw-w64-ucrt-x86_64-vid.stab
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-whisper.cpp
+            mingw-w64-ucrt-x86_64-x264
+            mingw-w64-ucrt-x86_64-x265
+            mingw-w64-ucrt-x86_64-zimg
+
+      - name: Set version
+        id: set_version
+        shell: msys2 {0}
+        run: |
+          VERSION_INPUT="${{ inputs.version }}"
+          REF_NAME="${{ github.ref_name }}"
+          if [ -n "$VERSION_INPUT" ]; then
+            VERSION="${VERSION_INPUT#v}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(date +"%y.%-m.%-d")"
+          fi
+          TAG="v$VERSION"
+          echo "VERSION=$VERSION"
+          echo "TAG=$TAG"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cleanup dependencies
+        shell: msys2 {0}
+        run: |
+          pacman --noconfirm -Rdd mingw-w64-ucrt-x86_64-aom
+
+      - name: Build portable Shotcut
+        shell: msys2 {0}
+        run: |
+          sed -i "s|https://github.com/mltframework/shotcut.git|${{ github.server_url }}/${{ github.repository }}.git|" scripts/build-shotcut-msys2.sh
+          grep -F "${{ github.server_url }}/${{ github.repository }}.git" scripts/build-shotcut-msys2.sh
+          echo "INSTALL_DIR=\"$(pwd)/build\"" > build-shotcut.conf
+          echo "SHOTCUT_VERSION=\"$VERSION\"" >> build-shotcut.conf
+          echo "SHOTCUT_HEAD=0" >> build-shotcut.conf
+          echo "SHOTCUT_REVISION=${{ github.sha }}" >> build-shotcut.conf
+          bash scripts/build-shotcut-msys2.sh
+
+      - name: Package portable zip
+        shell: msys2 {0}
+        run: |
+          cd build
+          zip -gr "shotcut-win64-$VERSION.zip" Shotcut
+
+      - name: Setup ISCC
+        shell: msys2 {0}
+        run: |
+          mkdir -p "$HOME/bin"
+          pushd "$HOME/bin"
+          curl -fsSL -o iscc-6.7.3.txz https://s3.amazonaws.com/misc.meltymedia/shotcut-build/iscc-6.7.3.txz
+          tar -xJf iscc-6.7.3.txz
+          rm iscc-6.7.3.txz
+          popd
+
+      - name: Package Windows installer
+        shell: msys2 {0}
+        run: |
+          PATH="$HOME/bin:$PATH"
+          cp icons/shotcut-logo-64.png build/
+          cp packaging/windows/shotcut.iss build/
+          cd build
+          sed -i "s/YY.MM.DD/$VERSION/" shotcut.iss
+          ISCC -Q -O. shotcut.iss
+          mv shotcut-setup.exe "shotcut-win64-$VERSION.exe"
+
+      - name: Generate checksums
+        shell: msys2 {0}
+        run: |
+          cd build
+          sha256sum "shotcut-win64-$VERSION.exe" "shotcut-win64-$VERSION.zip" > sha256sums.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64-release-unsigned
+          path: |
+            build/shotcut-win64-${{ steps.set_version.outputs.version }}.exe
+            build/shotcut-win64-${{ steps.set_version.outputs.version }}.zip
+            build/sha256sums.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXE="build/shotcut-win64-${VERSION}.exe"
+          ZIP="build/shotcut-win64-${VERSION}.zip"
+          SUMS="build/sha256sums.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$EXE" "$ZIP" "$SUMS" --clobber
+          else
+            EXTRA_ARGS=()
+            if [ "${{ inputs.prerelease }}" = "true" ]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$EXE" "$ZIP" "$SUMS" \
+              --target "${{ github.sha }}" \
+              --title "Shotcut ${TAG} (Windows)" \
+              --notes "Windows x64 build from commit ${{ github.sha }} (unsigned installer + portable zip)." \
+              "${EXTRA_ARGS[@]}"
+          fi
