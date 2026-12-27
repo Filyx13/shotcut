@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,35 +23,50 @@ import org.shotcut.qml
 Item {
     property alias duration: timeSpinner.value
     property bool _blockUpdate: false
+    property string _prefix: filter.get('mlt_service') === 'placebo.movit.opacity' ? 'param.' : ''
+    property string opacityParam: _prefix + 'opacity'
+    property string alphaParam: _prefix + 'alpha'
 
     function updateFilter() {
-        var filterDuration = producer.duration;
-        filter.set('opacity', '%1$=1; %2=0'.arg(filterDuration - Math.max(duration, 2)).arg(filterDuration - 1));
+        var keyType = filter.animateOutType;
+        filter.resetProperty(opacityParam);
+        filter.set(opacityParam, 1, filter.duration - Math.max(duration, 2), keyType);
+        filter.set(opacityParam, 0, filter.duration - 1);
     }
 
     width: 100
     height: 50
     objectName: 'fadeOut'
     Component.onCompleted: {
+        _blockUpdate = true;
         if (filter.isNew) {
-            filter.set('alpha', 1);
+            filter.set(alphaParam, 1);
             duration = Math.ceil(settings.videoOutDuration * profile.fps);
+            filter.animateOut = duration;
+            filter.animateOutType = KeyframesModel.SmoothNaturalInterpolation;
+            updateFilter();
         } else if (filter.animateOut === 0) {
             // Convert legacy filter.
+            var keyType = filter.getKeyFrameType(opacityParam, 0);
             duration = filter.duration;
             filter.set('in', producer.in);
             filter.set('out', producer.out);
+            filter.animateOut = duration;
+            filter.animateOutType = keyType >= 0 ? keyType : KeyframesModel.SmoothNaturalInterpolation;
+            updateFilter();
         } else {
             duration = filter.animateOut;
         }
-        alphaCheckbox.checked = filter.get('alpha') != 1;
+        alphaCheckbox.checked = filter.get(alphaParam) != 1;
+        _blockUpdate = false;
     }
 
     Connections {
         function onAnimateOutChanged() {
+            var prev = _blockUpdate;
             _blockUpdate = true;
             duration = filter.animateOut;
-            _blockUpdate = false;
+            _blockUpdate = prev;
         }
 
         target: filter
@@ -94,7 +109,7 @@ Item {
 
             text: qsTr('Adjust opacity instead of fade with black')
             // When =-1, alpha follows opacity value.
-            onClicked: filter.set('alpha', checked ? -1 : 1)
+            onClicked: filter.set(alphaParam, checked ? -1 : 1)
         }
 
         Item {

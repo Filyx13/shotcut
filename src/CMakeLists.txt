@@ -5,6 +5,23 @@ option(SHOTCUT_ENABLE_LLAMA_SERVER "Enable the llama-server local model provider
 add_executable(shotcut WIN32 MACOSX_BUNDLE
   abstractproducerwidget.cpp abstractproducerwidget.h
   actions.cpp actions.h
+  api/apicatalog.cpp api/apicatalog.h
+  api/apidocs.cpp api/apidocs.h
+  api/apifilters.cpp api/apifilters.h
+  api/apiinvoker.cpp api/apiinvoker.h
+  api/apijobs.cpp api/apijobs.h
+  api/apimarkers.cpp api/apimarkers.h
+  api/apisubtitles.cpp api/apisubtitles.h
+  api/apiobject.cpp api/apiobject.h
+  api/apiplayer.cpp api/apiplayer.h
+  api/apiplaylist.cpp api/apiplaylist.h
+  api/apiproject.cpp api/apiproject.h
+  api/apitimeline.cpp api/apitimeline.h
+  api/apiundo.cpp api/apiundo.h
+  api/apiutil.cpp api/apiutil.h
+  api/filteranimation.cpp api/filteranimation.h
+  api/shotcutapi.cpp api/shotcutapi.h
+  api/transaction.cpp api/transaction.h
   autosavefile.cpp autosavefile.h
   commands/filtercommands.cpp commands/filtercommands.h
   commands/markercommands.cpp commands/markercommands.h
@@ -18,9 +35,10 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   coproducer/openaicompatibleprovider.cpp coproducer/openaicompatibleprovider.h
   mcp/forumsearch.cpp mcp/forumsearch.h
   mcp/httpserver.cpp mcp/httpserver.h
+  mcp/mcpbridge.cpp mcp/mcpbridge.h
   mcp/mcpclient.cpp mcp/mcpclient.h
+  mcp/mcpedittool.cpp mcp/mcpedittool.h
   mcp/mcpserver.cpp mcp/mcpserver.h
-  mcp/projectinspector.cpp mcp/projectinspector.h
   mcp/shotcuttools.cpp mcp/shotcuttools.h
   mcp/tooldefinition.h
   mcp/toolregistry.cpp mcp/toolregistry.h
@@ -43,6 +61,7 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   dialogs/durationdialog.cpp dialogs/durationdialog.h
   dialogs/durationdialog.ui
   dialogs/editmarkerdialog.cpp dialogs/editmarkerdialog.h
+  dialogs/edittransactiondialog.cpp dialogs/edittransactiondialog.h
   dialogs/filedatedialog.cpp dialogs/filedatedialog.h
   dialogs/filedownloaddialog.cpp dialogs/filedownloaddialog.h
   dialogs/listselectiondialog.cpp dialogs/listselectiondialog.h
@@ -51,6 +70,7 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   dialogs/multifileexportdialog.cpp dialogs/multifileexportdialog.h
   dialogs/resourcedialog.cpp dialogs/resourcedialog.h
   dialogs/saveimagedialog.cpp dialogs/saveimagedialog.h
+  dialogs/simpleshapedialog.cpp dialogs/simpleshapedialog.h
   dialogs/slideshowgeneratordialog.cpp dialogs/slideshowgeneratordialog.h
   dialogs/speechdialog.h dialogs/speechdialog.cpp
   dialogs/subtitletrackdialog.cpp dialogs/subtitletrackdialog.h
@@ -83,6 +103,7 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   docks/scopedock.cpp docks/scopedock.h
   docks/subtitlesdock.cpp docks/subtitlesdock.h
   docks/timelinedock.cpp docks/timelinedock.h
+  exportpreset.cpp exportpreset.h
   FlatpakWrapperGenerator.cpp FlatpakWrapperGenerator.h
   gpuinfo.cpp gpuinfo.h
   htmlgenerator.h htmlgenerator.cpp
@@ -91,6 +112,7 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   jobs/bitrateviewerjob.h jobs/bitrateviewerjob.cpp
   jobs/dockerpulljob.h jobs/dockerpulljob.cpp
   jobs/encodejob.cpp jobs/encodejob.h
+  jobs/exportjobbuilder.cpp jobs/exportjobbuilder.h
   jobs/ffmpegjob.cpp jobs/ffmpegjob.h
   jobs/ffprobejob.cpp jobs/ffprobejob.h
   jobs/gopro2gpxjob.cpp jobs/gopro2gpxjob.h
@@ -172,7 +194,12 @@ add_executable(shotcut WIN32 MACOSX_BUNDLE
   spatialmedia/sa3d.cpp spatialmedia/sa3d.h
   spatialmedia/spatialmedia.cpp spatialmedia/spatialmedia.h
   transportcontrol.h
+  simplekeyframeeasing.cpp simplekeyframeeasing.h
   util.cpp util.h
+  util_resource.cpp
+  vulkanpreview.cpp vulkanpreview.h vulkanpreview_p.h
+  vulkanpreviewrenderer.cpp vulkanpreviewrenderer.h
+  vulkanvideoitem.cpp vulkanvideoitem.h
   videowidget.cpp videowidget.h
   hdrpreviewwindow.cpp hdrpreviewwindow.h
   widgets/alsawidget.cpp widgets/alsawidget.h
@@ -311,7 +338,23 @@ if(QSB_EXECUTABLE)
       COMMENT "Compiling HDR gain shader"
     )
   endif()
-  add_custom_target(hdr_shaders ALL DEPENDS ${HDR_GAIN_QSB})
+  set(VULKAN_PREVIEW_VERT ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.vert)
+  set(VULKAN_PREVIEW_VERT_QSB ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.vert.qsb)
+  set(VULKAN_PREVIEW_FRAG ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.frag)
+  set(VULKAN_PREVIEW_FRAG_QSB ${CMAKE_CURRENT_SOURCE_DIR}/qml/views/vulkan_preview.frag.qsb)
+  add_custom_command(
+    OUTPUT ${VULKAN_PREVIEW_VERT_QSB}
+    COMMAND ${QSB_EXECUTABLE} --glsl "100 es,120,150" --hlsl 50 --msl 12 -o ${VULKAN_PREVIEW_VERT_QSB} ${VULKAN_PREVIEW_VERT}
+    DEPENDS ${VULKAN_PREVIEW_VERT}
+    COMMENT "Compiling Vulkan preview vertex shader"
+  )
+  add_custom_command(
+    OUTPUT ${VULKAN_PREVIEW_FRAG_QSB}
+    COMMAND ${QSB_EXECUTABLE} --glsl "100 es,120,150" --hlsl 50 --msl 12 -o ${VULKAN_PREVIEW_FRAG_QSB} ${VULKAN_PREVIEW_FRAG}
+    DEPENDS ${VULKAN_PREVIEW_FRAG}
+    COMMENT "Compiling Vulkan preview fragment shader"
+  )
+  add_custom_target(hdr_shaders ALL DEPENDS ${HDR_GAIN_QSB} ${VULKAN_PREVIEW_VERT_QSB} ${VULKAN_PREVIEW_FRAG_QSB})
   add_dependencies(shotcut hdr_shaders)
 endif()
 
@@ -353,8 +396,11 @@ target_compile_definitions(shotcut PRIVATE SHOTCUT_VERSION="${SHOTCUT_VERSION}")
 if(EXTERNAL_LAUNCHERS)
   target_compile_definitions(shotcut PRIVATE EXTERNAL_LAUNCHERS)
 endif()
-if(USE_VULKAN)
-  target_compile_definitions(shotcut PRIVATE USE_VULKAN)
+if(USE_VULKAN_DECODE)
+  target_compile_definitions(shotcut PRIVATE USE_VULKAN_DECODE)
+endif()
+if(SHOTCUT_MLT_VULKAN_EXPORT)
+  target_compile_definitions(shotcut PRIVATE SHOTCUT_MLT_VULKAN_EXPORT)
 endif()
 if(BUILD_MINIMAL_MEDIA_BACKEND)
   target_compile_definitions(shotcut PRIVATE BUILD_MINIMAL_MEDIA_BACKEND)
@@ -386,7 +432,8 @@ if(WIN32)
     install(TARGETS shotcut RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
   endif()
 
-  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
+  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/ PATTERN "scripts" EXCLUDE)
+  install(DIRECTORY qml/scripts/ DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/scripts)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/filter-sets DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/voices DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/src/resources DESTINATION ${CMAKE_INSTALL_PREFIX}/share/shotcut/)
@@ -404,6 +451,14 @@ if(APPLE)
   find_library(FOUNDATION Foundation)
   find_library(COCOA Cocoa)
   target_link_libraries(shotcut PRIVATE ${FOUNDATION} ${COCOA})
+  if(SHOTCUT_MLT_VULKAN_METAL)
+    target_compile_definitions(shotcut PRIVATE SHOTCUT_METAL_VULKAN_PREVIEW)
+    target_sources(shotcut PRIVATE
+      metalpreview.mm metalpreview.h
+      metalpreviewrenderer.mm metalpreviewrenderer.h)
+    target_link_libraries(shotcut PRIVATE
+      "-framework CoreVideo" "-framework Metal" "-framework CoreFoundation")
+  endif()
   set(APP_ICON ${CMAKE_SOURCE_DIR}/packaging/macos/shotcut.icns)
   target_sources(shotcut PRIVATE ${APP_ICON})
   set_source_files_properties(${APP_ICON} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
@@ -419,7 +474,8 @@ if(APPLE)
   endif()
 
   install(TARGETS shotcut BUNDLE DESTINATION ${CMAKE_INSTALL_PREFIX})
-  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
+  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/ PATTERN "scripts" EXCLUDE)
+  install(DIRECTORY qml/scripts/ DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/scripts)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/filter-sets DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/voices DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/elements DESTINATION ${CMAKE_INSTALL_PREFIX}/Shotcut.app/Contents/Resources/shotcut/)
@@ -431,9 +487,11 @@ if(UNIX AND NOT APPLE)
   file(CREATE_LINK ${CMAKE_SOURCE_DIR}/filter-sets ${CMAKE_BINARY_DIR}/share/shotcut/filter-sets SYMBOLIC)
   file(CREATE_LINK ${CMAKE_SOURCE_DIR}/voices ${CMAKE_BINARY_DIR}/share/shotcut/voices SYMBOLIC)
   file(CREATE_LINK ${CMAKE_SOURCE_DIR}/elements ${CMAKE_BINARY_DIR}/share/shotcut/elements SYMBOLIC)
+  file(CREATE_LINK ${CMAKE_SOURCE_DIR}/src/qml/scripts ${CMAKE_BINARY_DIR}/share/shotcut/scripts SYMBOLIC)
   include(GNUInstallDirs)
   install(TARGETS shotcut RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
+  install(DIRECTORY qml DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/ PATTERN "scripts" EXCLUDE)
+  install(DIRECTORY qml/scripts/ DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/scripts)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/filter-sets DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/voices DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)
   install(DIRECTORY ${CMAKE_SOURCE_DIR}/elements DESTINATION ${CMAKE_INSTALL_DATADIR}/shotcut/)

@@ -28,6 +28,7 @@
 #include <QScopedPointer>
 #include <QString>
 #include <QTemporaryFile>
+#include <QTimer>
 #include <QUuid>
 
 #define MLT_LC_CATEGORY LC_ALL
@@ -72,6 +73,8 @@ public:
     static Controller &singleton(QObject *parent = nullptr);
     virtual ~Controller();
     static void destroy();
+    /* Write the placebo shader cache. Normal quit uses _Exit() and skips ~Controller(). */
+    static void savePlaceboCache();
 
     virtual QObject *videoWidget() = 0;
     virtual int setProducer(Mlt::Producer *, bool isMulti = false);
@@ -91,6 +94,7 @@ public:
     double volume() const;
     void onWindowResize();
     virtual void seek(int position);
+    void setScrubbing(bool scrubbing);
     virtual void refreshConsumer(bool scrubAudio = false);
     bool saveXML(const QString &filename,
                  Service *service = nullptr,
@@ -157,6 +161,8 @@ public:
     ShotcutSettings::ProcessingMode processingMode() const { return m_processingMode; }
     QString colorTrc() const;
     void setColorTrc(const QString &trc);
+    QString tonemapping() const { return m_tonemapping; }
+    void setTonemapping(const QString &tonemapping);
     bool isHDR() const;
     Mlt::Repository *repository() const { return m_repo; }
     Mlt::Profile &profile() { return m_profile; }
@@ -186,6 +192,9 @@ public:
     bool blockRefresh(bool block);
     void configureHardwareDecoder(bool enable);
     static void setSafeMode();
+    static bool isVulkanFilter(const QString &service);
+    static bool isGpuFilter(const QString &service);
+    static const char *lumaTransitionService();
 
     class RefreshBlocker
     {
@@ -197,7 +206,10 @@ public:
 protected:
     Mlt::Repository *m_repo;
     QScopedPointer<Mlt::Producer> m_producer;
-    QScopedPointer<Mlt::FilteredConsumer> m_consumer;
+    QScopedPointer<Mlt::Consumer> m_consumer;
+    // pause() starts the consumer again on the current producer. A caller that
+    // is about to drop that producer returns false so close() only stops it.
+    virtual bool pauseOnClose() const { return true; }
 
 private:
     Mlt::Profile m_profile;
@@ -205,6 +217,7 @@ private:
     int m_audioChannels{2};
     ShotcutSettings::ProcessingMode m_processingMode{ShotcutSettings::Native8Cpu};
     QString m_colorTrc;
+    QString m_tonemapping{QStringLiteral("auto")};
     QScopedPointer<Mlt::Filter> m_jackFilter;
     QString m_url;
     double m_volume{1.0};
@@ -215,6 +228,8 @@ private:
     QString m_projectFolder;
     QMutex m_saveXmlMutex;
     bool m_blockRefresh;
+    bool m_scrubbing{false};
+    QTimer m_scrubSettleTimer;
 
     static void on_jack_started(mlt_properties owner, void *object, mlt_event_data data);
     void onJackStarted(int position);

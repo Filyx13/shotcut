@@ -18,14 +18,17 @@
 #include "mltcontroller.h"
 
 #include "Logger.h"
+#include "controllers/addonqmlgenerator.h"
 #include "controllers/filtercontroller.h"
 #include "mainwindow.h"
 #include "proxymanager.h"
 #include "qmltypes/qmlmetadata.h"
 #include "settings.h"
 #include "shotcut_mlt_properties.h"
+#include "simplekeyframeeasing.h"
 #include "util.h"
 #include "videowidget.h"
+#include "vulkanpreview.h"
 #if defined(Q_OS_WIN)
 #include "widgets/d3dvideowidget.h"
 #include "widgets/openglvideowidget.h"
@@ -37,6 +40,7 @@
 
 #include <Mlt.h>
 #include <QApplication>
+#include <QDir>
 #include <QFileInfo>
 #include <QMetaType>
 #include <QPalette>
@@ -68,10 +72,49 @@ Controller::Controller()
     if (!qEnvironmentVariableIsSet("MLT_REPOSITORY_DENY")) {
         setSafeMode();
     }
+    const QString cachePath
+        = QDir(Settings.appDataLocation()).filePath(QStringLiteral("placebo_shader_cache.bin"));
+    ::qputenv("MLT_PLACEBO_CACHE_PATH", QFile::encodeName(cachePath));
+#if defined(Q_OS_MAC)
+    // The Vulkan loader needs this to find MoltenVK.
+    if (!::qEnvironmentVariableIsSet("VK_DRIVER_FILES")) {
+        const QString jsonPath = QDir::cleanPath(
+            QCoreApplication::applicationDirPath()
+            + QStringLiteral("/../Resources/vulkan/icd.d/MoltenVK_icd.json"));
+        if (QFile::exists(jsonPath))
+            ::qputenv("VK_DRIVER_FILES", QFile::encodeName(jsonPath));
+    }
+#endif
     m_repo = Mlt::Factory::init();
     m_processingMode = Settings.processingMode();
+    if (Settings.isVulkan()) {
+        // init_gpu() publishes placebo.vulkan only when this is already vulkan.
+        // The player is constructed before readPlayerSettings() would set it, and
+        // a D3D11 GPU created first cannot be shared with the decoder.
+        // MoltenVK has no video decode queue. Requesting vulkan here makes the
+        // decoder fall back to software. macOS keeps VideoToolbox and uploads
+        // that picture onto the Vulkan device.
+#if defined(USE_VULKAN_DECODE) && !defined(Q_OS_MAC)
+        if (Settings.playerPreviewHardwareDecoder()
+            && !qEnvironmentVariableIsSet("MLT_AVFORMAT_HWACCEL"))
+            ::qputenv("MLT_AVFORMAT_HWACCEL", "vulkan");
+#endif
+        // Allocate GPU and publish it
+        Filter(m_profile, "placebo.render");
+    }
     resetLocale();
     initFiltersClipboard();
+    m_scrubSettleTimer.setSingleShot(true);
+    m_scrubSettleTimer.setInterval(150);
+    QObject::connect(&m_scrubSettleTimer, &QTimer::timeout, [this]() {
+        if (m_consumer && m_consumer->is_valid() && m_consumer->get_int("scrub_keyframe")) {
+            m_consumer->set("scrub_keyframe", 0);
+            if (isPaused()) {
+                m_consumer->purge();
+                Controller::refreshConsumer(false);
+            }
+        }
+    });
     updateAvformatCaching(0);
     LOG_DEBUG() << "end";
 }
@@ -81,6 +124,7 @@ Controller &Controller::singleton(QObject *parent)
     if (!instance) {
         qRegisterMetaType<Mlt::Frame>("Mlt::Frame");
         qRegisterMetaType<SharedFrame>("SharedFrame");
+        // LinearVulkan forces playerOldVideoOutput() off so it uses VideoWidget.
         if (Settings.playerOldVideoOutput()) {
 #if defined(Q_OS_WIN)
             if (QSGRendererInterface::Direct3D11 == QQuickWindow::graphicsApi())
@@ -104,12 +148,23 @@ Controller::~Controller()
     LOG_DEBUG() << "begin";
     close();
     closeConsumer();
+    savePlaceboCache();
+    if (instance == this)
+        instance = nullptr;
     LOG_DEBUG() << "end";
 }
 
 void Controller::destroy()
 {
     delete instance;
+    instance = nullptr;
+}
+
+void Controller::savePlaceboCache()
+{
+    Mlt::Properties events(mlt_factory_event_object());
+    if (events.is_valid())
+        events.fire_event("placebo-save-cache");
 }
 
 int Controller::setProducer(Mlt::Producer *producer, bool)
@@ -144,7 +199,7 @@ int Controller::open(const QString &url, const QString &urlToSave, bool skipConv
         // MLT xml producer does URL decoding; so if the URL contains % it must be encoded.
         myUrl = QUrl::toPercentEncoding(url).constData();
     }
-    if (Settings.playerGPU() && !profile().is_explicit())
+    if (Settings.isMovit() && !profile().is_explicit())
         // Prevent loading normalizing filters, which might be Movit ones that
         // may not have a proper OpenGL context when requesting a sample frame.
         newProducer = new Mlt::Producer(profile(), "abnormal", myUrl.toUtf8().constData());
@@ -159,7 +214,7 @@ int Controller::open(const QString &url, const QString &urlToSave, bool skipConv
         }
         updatePreviewProfile();
         setPreviewScale(Settings.playerPreviewScale());
-        if (url.endsWith(".mlt")) {
+        if (url.endsWith(".mlt") || url.endsWith(".xml")) {
             // Load the number of audio channels being used when this project was created.
             int channels = newProducer->get_int(kShotcutProjectAudioChannels);
             if (!channels)
@@ -170,9 +225,15 @@ int Controller::open(const QString &url, const QString &urlToSave, bool skipConv
             if (!mode.isEmpty()) {
                 m_processingMode = Settings.processingModeId(mode);
             }
+            // Load the tone mapping curve used when this project was created.
+            if (newProducer->property_exists(kShotcutProjectTonemapping)) {
+                setTonemapping(QString::fromLatin1(newProducer->get(kShotcutProjectTonemapping)));
+            } else {
+                setTonemapping(Settings.playerTonemapping());
+            }
         }
         if (Util::isFpsDifferent(profile().fps(), fps)
-            || (Settings.playerGPU() && !profile().is_explicit())) {
+            || (Settings.isMovit() && !profile().is_explicit())) {
             // Reload with correct FPS or with Movit normalizing filters attached.
             delete newProducer;
             newProducer = new Mlt::Producer(profile(), myUrl.toUtf8().constData());
@@ -213,8 +274,19 @@ bool Controller::openXML(const QString &filename)
 
 void Controller::close()
 {
+    // pauseOnClose() is false while the displayed frame belongs to the
+    // producer about to be dropped. Stopping joins get_image. pause() would
+    // start the consumer again on that producer.
+    const bool holdConsumer = !pauseOnClose();
+    if (holdConsumer && m_consumer && !m_consumer->is_stopped())
+        m_consumer->stop();
     if (m_profile.is_explicit()) {
-        pause();
+        if (holdConsumer && m_consumer && m_consumer->is_stopped()) {
+            if (m_producer && !isPaused())
+                m_producer->set_speed(0);
+        } else {
+            pause();
+        }
     } else if (m_consumer && !m_consumer->is_stopped()) {
         m_consumer->stop();
     }
@@ -226,14 +298,22 @@ void Controller::close()
 
 void Controller::closeConsumer()
 {
-    if (m_consumer)
+    m_scrubSettleTimer.stop();
+    m_scrubbing = false;
+    if (m_consumer) {
+        m_consumer->set("scrub_keyframe", 0);
         m_consumer->stop();
+    }
     m_consumer.reset();
     m_jackFilter.reset();
 }
 
 void Controller::play(double speed)
 {
+    m_scrubSettleTimer.stop();
+    m_scrubbing = false;
+    if (m_consumer)
+        m_consumer->set("scrub_keyframe", 0);
     if (m_jackFilter) {
         if (speed == 1.0)
             m_jackFilter->fire_event("jack-start");
@@ -289,6 +369,10 @@ void Controller::pause(int position)
 
 void Controller::stop()
 {
+    m_scrubSettleTimer.stop();
+    m_scrubbing = false;
+    if (m_consumer)
+        m_consumer->set("scrub_keyframe", 0);
     if (m_consumer && !m_consumer->is_stopped())
         m_consumer->stop();
     if (m_producer)
@@ -460,6 +544,10 @@ void Controller::seek(int position)
             m_producer->set_speed(0);
         m_producer->seek(position);
         if (m_consumer && m_consumer->is_valid()) {
+            if (m_scrubbing) {
+                m_consumer->set("scrub_keyframe", 1);
+                m_scrubSettleTimer.start();
+            }
             if (m_consumer->is_stopped()) {
                 m_consumer->start();
             } else {
@@ -473,6 +561,27 @@ void Controller::seek(int position)
             stopJack();
         ++m_skipJackEvents;
         fire_jack_seek_event(m_jackFilter->get_properties(), position);
+    }
+}
+
+void Controller::setScrubbing(bool scrubbing)
+{
+    if (scrubbing) {
+        m_scrubbing = true;
+        if (m_consumer && m_consumer->is_valid())
+            m_consumer->set("scrub_keyframe", 1);
+        m_scrubSettleTimer.start();
+    } else {
+        m_scrubSettleTimer.stop();
+        m_scrubbing = false;
+        if (m_consumer && m_consumer->is_valid()) {
+            const bool wasKeyframe = m_consumer->get_int("scrub_keyframe") != 0;
+            m_consumer->set("scrub_keyframe", 0);
+            if (wasKeyframe && isPaused()) {
+                m_consumer->purge();
+                Controller::refreshConsumer(false);
+            }
+        }
     }
 }
 
@@ -503,6 +612,9 @@ bool Controller::saveXML(const QString &filename,
         s.set(kShotcutProjectFolder, m_projectFolder.isEmpty() ? 0 : 1);
         s.set(kShotcutProjectProcessingMode,
               Settings.processingModeStr(Settings.processingMode()).toUtf8().constData());
+        if (Settings.processingMode() == ShotcutSettings::LinearVulkan) {
+            s.set(kShotcutProjectTonemapping, m_tonemapping.toLatin1().constData());
+        }
         if (!projectNote.isEmpty()) {
             s.set(kShotcutProjectNote, projectNote.toUtf8().constData());
         } else {
@@ -663,6 +775,17 @@ void Controller::setProcessingMode(ShotcutSettings::ProcessingMode mode)
         m_processingMode = mode;
         consumerChanged();
     }
+}
+
+void Controller::setTonemapping(const QString &tonemapping)
+{
+    QString value = tonemapping.isEmpty() ? QStringLiteral("auto") : tonemapping;
+    if (value == QLatin1String("bt2390"))
+        value = QStringLiteral("bt.2390");
+    else if (value == QLatin1String("bt2446a"))
+        value = QStringLiteral("bt.2446a");
+    LOG_DEBUG() << value;
+    m_tonemapping = value;
 }
 
 QString Controller::colorTrc() const
@@ -992,7 +1115,10 @@ QImage Controller::image(Mlt::Frame *frame, int width, int height)
         }
         mlt_image_format format = mlt_image_rgba;
         const uchar *image = frame->get_image(format, width, height);
-        if (image) {
+        // Conversion from mlt_image_vulkan fails without changing the pointer.
+        // Copying that struct as pixels crashes. A thumbnail is not worth a
+        // GPU download on this thread.
+        if (image && format == mlt_image_rgba) {
             QImage temp(width, height, QImage::Format_ARGB32);
             memcpy(temp.scanLine(0), image, size_t(width * height * 4));
             result = temp.rgbSwapped();
@@ -1048,17 +1174,20 @@ bool Controller::isAudioFilter(const QString &name)
 int Controller::realTime() const
 {
     int realtime = 1;
-    if (!Settings.playerRealtime()) {
-        if (Settings.playerGPU()) {
+#if QT_POINTER_SIZE == 4
+    // Limit to 1 rendering thread on 32-bit process to reduce memory usage.
+    int threadCount = 1;
+#else
+    int threadCount = QThread::idealThreadCount();
+#endif
+    threadCount = threadCount > 2 ? qMin(threadCount - 1, 3) : 1;
+
+    if (Settings.isVulkan()) {
+        realtime = Settings.playerRealtime() ? qMin(threadCount, 2) : -qMin(threadCount, 3);
+    } else if (!Settings.playerRealtime()) {
+        if (Settings.isMovit()) {
             return -1;
         }
-#if QT_POINTER_SIZE == 4
-        // Limit to 1 rendering thread on 32-bit process to reduce memory usage.
-        int threadCount = 1;
-#else
-        int threadCount = QThread::idealThreadCount();
-#endif
-        threadCount = threadCount > 2 ? qMin(threadCount - 1, 4) : 1;
         realtime = -threadCount;
     }
     return realtime;
@@ -1162,12 +1291,30 @@ QUuid Controller::ensureHasUuid(Mlt::Properties &properties) const
     return newUid;
 }
 
+bool Controller::isVulkanFilter(const QString &service)
+{
+    return AddOnQmlGenerator::isVulkanService(service);
+}
+
+bool Controller::isGpuFilter(const QString &service)
+{
+    return service.startsWith(QLatin1String("movit.")) || service.startsWith(QLatin1String("glsl."))
+           || isVulkanFilter(service);
+}
+
+const char *Controller::lumaTransitionService()
+{
+    if (Settings.isVulkan())
+        return "placebo.luma_mix";
+    return Settings.isMovit() ? "movit.luma_mix" : "luma";
+}
+
 static int indexOfFirstNonGpu(Producer &toProducer)
 {
     for (int i = 0; i < toProducer.filter_count(); i++) {
         QScopedPointer<Mlt::Filter> filter(toProducer.filter(i));
         if (Util::isUserFilter(filter.data()) && filter->get("mlt_service")) {
-            if (!QString::fromLatin1(filter->get("mlt_service")).startsWith("movit."))
+            if (!Controller::isGpuFilter(QString::fromLatin1(filter->get("mlt_service"))))
                 return i;
         }
     }
@@ -1175,7 +1322,7 @@ static int indexOfFirstNonGpu(Producer &toProducer)
     for (int i = 0; i < toChain.link_count(); i++) {
         QScopedPointer<Mlt::Link> link(toChain.link(i));
         if (Util::isUserLink(link.data()) && link->get("mlt_service")) {
-            if (!QString::fromLatin1(link->get("mlt_service")).startsWith("movit."))
+            if (!Controller::isGpuFilter(QString::fromLatin1(link->get("mlt_service"))))
                 return i;
         }
     }
@@ -1353,22 +1500,37 @@ void Controller::pasteFilters(Mlt::Producer *producer, Producer *fromProducer)
     }
 }
 
-static void promoteSimpleKeyframeProperty(Mlt::Filter &filter,
-                                          QmlMetadata *meta,
-                                          const QString &name)
+static bool rebuildFadeOutKeyframes(Mlt::Filter *filter, const QString &filterName)
 {
-    if (!meta || !meta->keyframes() || filter.get_animation(name.toUtf8().constData()))
-        return;
+    const char *key = nullptr;
+    double startValue = 1.0;
+    double endValue = 0.0;
+    mlt_keyframe_type defaultType = mlt_keyframe_linear;
 
-    // Cause a string property to be interpreted as an animated value.
-    const QByteArray key = name.toUtf8();
-    QmlKeyframesParameter *parameter = meta->keyframes()->parameter(name);
-    if (parameter && parameter->isColor())
-        filter.anim_get_color(key.constData(), 0, filter.get_length());
-    else if (parameter && parameter->isRectangle())
-        filter.anim_get_rect(key.constData(), 0, filter.get_length());
-    else
-        filter.anim_get_double(key.constData(), 0, filter.get_length());
+    if (filterName == "fadeOutBrightness") {
+        key = filter->get_int("alpha") != 1 ? "alpha" : "level";
+    } else if (filterName == "fadeOutMovit" || filterName == "fadeOutVulkan") {
+        key = (filterName == "fadeOutVulkan") ? "param.opacity" : "opacity";
+        defaultType = mlt_keyframe_smooth_natural;
+    } else if (filterName == "fadeOutVolume") {
+        key = "level";
+        startValue = 0.0;
+        endValue = -60.0;
+    } else {
+        return false;
+    }
+
+    const int length = filter->get_length();
+    const auto keyType
+        = SimpleKeyframeEasing::fadeKeyframeType(*filter, key, true, length, defaultType);
+    filter->clear(key);
+    filter->anim_set(key,
+                     startValue,
+                     length - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
+                     0,
+                     keyType);
+    filter->anim_set(key, endValue, length - 1);
+    return true;
 }
 
 void Controller::adjustFilters(Producer &producer, int index)
@@ -1402,39 +1564,16 @@ void Controller::adjustFilters(Producer &producer, int index)
                 filter->set_in_and_out(filterIn, filterOut);
                 changed = true;
 
-                if (filterName == "fadeOutBrightness") {
-                    const char *key = filter->get_int("alpha") != 1 ? "alpha" : "level";
-                    filter->clear(key);
-                    filter->anim_set(key,
-                                     1,
-                                     filter->get_length()
-                                         - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
-                    filter->anim_set(key, 0, filter->get_length() - 1);
-                } else if (filterName == "fadeOutMovit") {
-                    filter->clear("opacity");
-                    filter->anim_set("opacity",
-                                     1,
-                                     filter->get_length()
-                                         - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
-                                     0,
-                                     mlt_keyframe_smooth);
-                    filter->anim_set("opacity", 0, filter->get_length() - 1);
-                } else if (filterName == "fadeOutVolume") {
-                    filter->clear("level");
-                    filter->anim_set("level",
-                                     0,
-                                     filter->get_length()
-                                         - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
-                    filter->anim_set("level", -60, filter->get_length() - 1);
-                } else if (filter->get_int(kShotcutAnimOutProperty) > 0) {
+                if (!rebuildFadeOutKeyframes(filter.data(), filterName)
+                    && filter->get_int(kShotcutAnimOutProperty) > 0) {
                     // Update simple keyframes.
                     QmlMetadata *meta = MAIN.filterController()->metadataForService(filter.data());
                     if (meta && meta->keyframes()) {
                         foreach (QString name, meta->keyframes()->simpleProperties()) {
-                            if (!filter->get_animation(name.toUtf8().constData()))
-                                promoteSimpleKeyframeProperty(*filter, meta, name);
-                            Mlt::Animation animation = filter->get_animation(
-                                name.toUtf8().constData());
+                            Mlt::Animation animation
+                                = SimpleKeyframeEasing::ensureAnimation(*filter,
+                                                                        name,
+                                                                        filter->get_length());
                             if (animation.is_valid()) {
                                 int n = animation.key_count();
                                 if (n > 1) {
@@ -1564,31 +1703,7 @@ void Controller::adjustFilter(
                 filter->set(kShotcutAnimOutProperty, filter->get_length());
             }
             filter->set_in_and_out(in + inDelta, filter->get_out());
-            if (filterName == "fadeOutBrightness") {
-                const char *key = filter->get_int("alpha") != 1 ? "alpha" : "level";
-                filter->clear(key);
-                filter->anim_set(key,
-                                 1,
-                                 filter->get_length()
-                                     - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
-                filter->anim_set(key, 0, filter->get_length() - 1);
-            } else if (filterName == "fadeOutMovit") {
-                filter->clear("opacity");
-                filter->anim_set("opacity",
-                                 1,
-                                 filter->get_length()
-                                     - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
-                                 0,
-                                 mlt_keyframe_smooth);
-                filter->anim_set("opacity", 0, filter->get_length() - 1);
-            } else if (filterName == "fadeOutVolume") {
-                filter->clear("level");
-                filter->anim_set("level",
-                                 0,
-                                 filter->get_length()
-                                     - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
-                filter->anim_set("level", -60, filter->get_length() - 1);
-            }
+            rebuildFadeOutKeyframes(filter, filterName);
             emit MAIN.serviceInChanged(inDelta, filter);
         } else if (Util::isUserFilter(filter) && filter->get_in() <= in) {
             filter->set_in_and_out(in + inDelta, filter->get_out());
@@ -1603,31 +1718,7 @@ void Controller::adjustFilter(
                 filter->set(kShotcutAnimOutProperty, filter->get_length());
             }
             filter->set_in_and_out(filter->get_in(), out - outDelta);
-            if (filterName == "fadeOutBrightness") {
-                const char *key = filter->get_int("alpha") != 1 ? "alpha" : "level";
-                filter->clear(key);
-                filter->anim_set(key,
-                                 1,
-                                 filter->get_length()
-                                     - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
-                filter->anim_set(key, 0, filter->get_length() - 1);
-            } else if (filterName == "fadeOutMovit") {
-                filter->clear("opacity");
-                filter->anim_set("opacity",
-                                 1,
-                                 filter->get_length()
-                                     - std::max(filter->get_int(kShotcutAnimOutProperty), 2),
-                                 0,
-                                 mlt_keyframe_smooth);
-                filter->anim_set("opacity", 0, filter->get_length() - 1);
-            } else if (filterName == "fadeOutVolume") {
-                filter->clear("level");
-                filter->anim_set("level",
-                                 0,
-                                 filter->get_length()
-                                     - std::max(filter->get_int(kShotcutAnimOutProperty), 2));
-                filter->anim_set("level", -60, filter->get_length() - 1);
-            }
+            rebuildFadeOutKeyframes(filter, filterName);
             emit MAIN.serviceOutChanged(outDelta, filter);
         } else if (Util::isUserFilter(filter) && filter->get_out() >= out) {
             filter->set_in_and_out(filter->get_in(), out - outDelta);
@@ -1637,9 +1728,8 @@ void Controller::adjustFilter(
             if ((filter->get_int(kShotcutAnimInProperty) || filter->get_int(kShotcutAnimOutProperty))
                 && meta && meta->keyframes()) {
                 for (const QString &name : meta->keyframes()->simpleProperties()) {
-                    if (!filter->get_animation(name.toUtf8().constData()))
-                        promoteSimpleKeyframeProperty(*filter, meta, name);
-                    Mlt::Animation animation = filter->get_animation(name.toUtf8().constData());
+                    Mlt::Animation animation
+                        = SimpleKeyframeEasing::ensureAnimation(*filter, name, filter->get_length());
                     if (animation.is_valid()) {
                         int n = animation.key_count();
                         if (n > 1) {
@@ -1906,20 +1996,16 @@ void Controller::configureHardwareDecoder(bool enable)
         if (!qEnvironmentVariableIsSet(var)) {
 #if defined(Q_OS_MAC)
             qputenv(var, "videotoolbox");
-#elif defined(USE_VULKAN)
-            qputenv(var, "vulkan");
 #elif defined(Q_OS_WIN)
-            qputenv(var, "d3d11va");
+#if defined(USE_VULKAN_DECODE)
+            if (Settings.isVulkan())
+                qputenv(var, "vulkan");
+            else
+#endif
+                qputenv(var, "d3d11va");
 #elif defined(Q_OS_LINUX)
             qputenv(var, "vaapi");
 #endif
-        }
-        var = "MLT_AVFORMAT_HWACCEL_PPS";
-        if (Settings.playerPreviewScale() == 0) {
-            if (!qEnvironmentVariableIsSet(var))
-                qputenv(var, "124416000"); // 1080p60
-        } else {
-            qunsetenv(var);
         }
     } else {
         qunsetenv("MLT_AVFORMAT_HWACCEL");

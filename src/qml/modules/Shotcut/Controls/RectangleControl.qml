@@ -31,6 +31,7 @@ Item {
     property bool isReframe: false
     property alias rectangle: rectangle
     property color handleColor: Qt.rgba(1, 1, 1, enabled ? 0.9 : 0.2)
+    property bool showSizeHandles: true
     property int snapMargin: 10
     property alias withRotation: rotationHandle.visible
     property alias rotation: rotationGroup.rotation
@@ -213,7 +214,8 @@ Item {
         return rotationGroup.rotation !== 0 || rotationLine.rotation !== 0;
     }
 
-    anchors.fill: parent
+    // Keep zero size instead of anchors.fill: parent so Qt 6.12+ pointer hit-testing
+    // does not prune handles moved outside videoItem's bounds.
     Component.onCompleted: {
         _positionDragLocked = filter.get('_shotcut:positionDragLocked') === '1';
     }
@@ -253,37 +255,37 @@ Item {
     Rectangle {
         visible: isReframe
         color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0)
-        anchors.left: parent.left
-        anchors.right: rectangle.left
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
+        x: 0
+        y: 0
+        width: Math.max(0, rectangle.x)
+        height: item.parent ? item.parent.height : 0
     }
 
     Rectangle {
         visible: isReframe
         color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0)
-        anchors.left: rectangle.left
-        anchors.right: rectangle.right
-        anchors.top: parent.top
-        anchors.bottom: rectangle.top
+        x: rectangle.x
+        y: 0
+        width: rectangle.width
+        height: Math.max(0, rectangle.y)
     }
 
     Rectangle {
         visible: isReframe
         color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0)
-        anchors.left: rectangle.right
-        anchors.right: parent.right
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
+        x: rectangle.x + rectangle.width
+        y: 0
+        width: item.parent ? Math.max(0, item.parent.width - x) : 0
+        height: item.parent ? item.parent.height : 0
     }
 
     Rectangle {
         visible: isReframe
         color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0)
-        anchors.left: rectangle.left
-        anchors.right: rectangle.right
-        anchors.top: rectangle.bottom
-        anchors.bottom: parent.bottom
+        x: rectangle.x
+        y: rectangle.y + rectangle.height
+        width: rectangle.width
+        height: item.parent ? Math.max(0, item.parent.height - y) : 0
     }
 
     Item {
@@ -423,7 +425,7 @@ Item {
             radius: width / 2
             z: 1
             anchors.centerIn: rotationGroup
-            anchors.verticalCenterOffset: -item.height / 4
+            anchors.verticalCenterOffset: -(item.parent ? item.parent.height : 0) / 4
             border.width: borderSize
             border.color: Qt.rgba(0, 0, 0, enabled ? 0.9 : 0.2)
 
@@ -479,7 +481,7 @@ Item {
     Rectangle {
         id: topLeftHandle
 
-        visible: !isRotated()
+        visible: showSizeHandles && !isRotated()
         color: handleColor
         width: handleSize
         height: handleSize
@@ -545,7 +547,7 @@ Item {
         color: handleColor
         width: handleSize
         height: handleSize
-        visible: aspectRatio !== 0 ? false : !isRotated()
+        visible: showSizeHandles && aspectRatio === 0 && !isRotated()
         border.width: borderSize
         border.color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0.2)
 
@@ -586,7 +588,7 @@ Item {
         color: handleColor
         width: handleSize
         height: handleSize
-        visible: aspectRatio !== 0 ? false : !isRotated()
+        visible: showSizeHandles && aspectRatio === 0 && !isRotated()
         border.width: borderSize
         border.color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0.2)
 
@@ -627,7 +629,7 @@ Item {
         color: handleColor
         width: handleSize
         height: handleSize
-        visible: aspectRatio !== 0 ? false : !isRotated()
+        visible: showSizeHandles && aspectRatio === 0 && !isRotated()
         border.width: borderSize
         border.color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0.2)
 
@@ -668,7 +670,7 @@ Item {
         color: handleColor
         width: handleSize
         height: handleSize
-        visible: aspectRatio !== 0 ? false : !isRotated()
+        visible: showSizeHandles && aspectRatio === 0 && !isRotated()
         border.width: borderSize
         border.color: Qt.rgba(0, 0, 0, item.enabled ? 0.4 : 0.2)
 
@@ -706,7 +708,7 @@ Item {
     Rectangle {
         id: topRightHandle
 
-        visible: !isRotated()
+        visible: showSizeHandles && !isRotated()
         color: handleColor
         width: handleSize
         height: handleSize
@@ -765,7 +767,7 @@ Item {
     Rectangle {
         id: bottomLeftHandle
 
-        visible: !isRotated()
+        visible: showSizeHandles && !isRotated()
         color: handleColor
         width: handleSize
         height: handleSize
@@ -824,7 +826,7 @@ Item {
     Rectangle {
         id: bottomRightHandle
 
-        visible: !isRotated()
+        visible: showSizeHandles && !isRotated()
         color: handleColor
         width: handleSize
         height: handleSize

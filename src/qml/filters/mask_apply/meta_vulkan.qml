@@ -14,18 +14,19 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
+import QtQuick
+import org.shotcut.qml
 
-#ifndef SHOTCUT_MCP_PROJECTINSPECTOR_H
-#define SHOTCUT_MCP_PROJECTINSPECTOR_H
-
-#include <QJsonObject>
-
-namespace Shotcut {
-namespace Mcp {
-
-QJsonObject inspectProject();
-
-} // namespace Mcp
-} // namespace Shotcut
-
-#endif // SHOTCUT_MCP_PROJECTINSPECTOR_H
+Metadata {
+    type: Metadata.Filter
+    name: qsTr("Mask: Apply")
+    keywords: qsTr('matte stencil alpha confine composite bounce', 'search keywords for the Mask: Apply video filter') + ' mask: apply #gpu #10bit'
+    objectName: 'vulkanMaskApply'
+    mlt_service: "mask_apply"
+    needsGPU: true
+    isVulkan: true
+    minimumVersion: '4'
+    qml: 'ui_vulkan.qml'
+    icon: 'icon.webp'
+    help: 'https://forum.shotcut.org/t/mask-apply/12859/1'
+}

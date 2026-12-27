@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2014-2025 Meltytech, LLC
+ * Copyright (c) 2014-2026 Meltytech, LLC
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,30 +23,50 @@ import org.shotcut.qml
 Item {
     property alias duration: timeSpinner.value
     property bool _blockUpdate: false
+    property string _prefix: filter.get('mlt_service') === 'placebo.movit.opacity' ? 'param.' : ''
+    property string opacityParam: _prefix + 'opacity'
+    property string alphaParam: _prefix + 'alpha'
+
+    function updateFilter() {
+        var keyType = filter.animateInType;
+        filter.resetProperty(opacityParam);
+        filter.set(opacityParam, 0, 0, keyType);
+        filter.set(opacityParam, 1, Math.max(Math.min(duration, filter.duration), 2) - 1);
+    }
 
     width: 100
     height: 50
     objectName: 'fadeIn'
     Component.onCompleted: {
+        _blockUpdate = true;
         if (filter.isNew) {
-            filter.set('alpha', 1);
+            filter.set(alphaParam, 1);
             duration = Math.ceil(settings.videoInDuration * profile.fps);
+            filter.animateIn = duration;
+            filter.animateInType = KeyframesModel.SmoothNaturalInterpolation;
+            updateFilter();
         } else if (filter.animateIn === 0) {
             // Convert legacy filter.
+            var keyType = filter.getKeyFrameType(opacityParam, 0);
             duration = filter.duration;
             filter.set('in', producer.in);
             filter.set('out', producer.out);
+            filter.animateIn = duration;
+            filter.animateInType = keyType >= 0 ? keyType : KeyframesModel.SmoothNaturalInterpolation;
+            updateFilter();
         } else {
             duration = filter.animateIn;
         }
-        alphaCheckbox.checked = filter.get('alpha') != 1;
+        alphaCheckbox.checked = filter.get(alphaParam) != 1;
+        _blockUpdate = false;
     }
 
     Connections {
         function onAnimateInChanged() {
+            var prev = _blockUpdate;
             _blockUpdate = true;
             duration = filter.animateIn;
-            _blockUpdate = false;
+            _blockUpdate = prev;
         }
 
         target: filter
@@ -72,9 +92,7 @@ Item {
                         return;
                     filter.startUndoParameterCommand(durationLabel.text);
                     filter.animateIn = duration;
-                    filter.resetProperty('opacity');
-                    filter.set('opacity', 0, 0, KeyframesModel.SmoothNaturalInterpolation);
-                    filter.set('opacity', 1, Math.max(Math.min(duration, filter.duration), 2) - 1);
+                    updateFilter();
                     filter.endUndoCommand();
                 }
                 onSetDefaultClicked: {
@@ -91,7 +109,7 @@ Item {
 
             text: qsTr('Adjust opacity instead of fade with black')
             // When =-1, alpha follows opacity value.
-            onClicked: filter.set('alpha', checked ? -1 : 1)
+            onClicked: filter.set(alphaParam, checked ? -1 : 1)
         }
 
         Item {

@@ -479,6 +479,8 @@ Rectangle {
                 property real startX
                 property real startY
 
+                onSkimChanged: application.setScrubbing(skim)
+
                 // This provides skimming and continuous scrubbing at the left/right edges.
                 anchors.fill: parent
                 hoverEnabled: true
@@ -505,11 +507,16 @@ Rectangle {
                     selectionBox.visible = false;
                 }
                 onExited: skim = false
+                onCanceled: {
+                    skim = false;
+                    scrub = false;
+                    selectionBox.visible = false;
+                }
                 onPositionChanged: mouse => {
                     if (!selectionBox.visible && (mouse.modifiers === (Qt.ShiftModifier | Qt.AltModifier) || (containsPress && scrub))) {
+                        skim = true;
                         timeline.position = (tracksFlickable.contentX + mouse.x) / multitrack.scaleFactor;
                         bubbleHelp.hide();
-                        skim = true;
                     } else {
                         skim = false;
                         if (mouse.x - startX < 0) {
@@ -522,19 +529,18 @@ Rectangle {
                         selectionBox.height = Math.abs(mouse.y - startY);
                     }
                 }
-            }
+                Timer {
+                    id: scrubTimer
 
-            Timer {
-                id: scrubTimer
-
-                interval: 25
-                repeat: true
-                running: parent.skim && parent.containsMouse && (parent.mouseX < 50 || parent.mouseX > parent.width - 50) && (timeline.position * multitrack.scaleFactor >= 50)
-                onTriggered: {
-                    if (parent.mouseX < 50)
-                        timeline.position -= 10;
-                    else
-                        timeline.position += 10;
+                    interval: 25
+                    repeat: true
+                    running: parent.skim && parent.containsMouse && (parent.mouseX < 50 || parent.mouseX > parent.width - 50) && (timeline.position * multitrack.scaleFactor >= 50)
+                    onTriggered: {
+                        if (parent.mouseX < 50)
+                            timeline.position -= 10;
+                        else
+                            timeline.position += 10;
+                    }
                 }
             }
 

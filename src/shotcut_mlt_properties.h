@@ -55,6 +55,8 @@
 #define kShotcutSkipConvertProperty "shotcut:skipConvert"
 #define kShotcutAnimInProperty "shotcut:animIn"
 #define kShotcutAnimOutProperty "shotcut:animOut"
+#define kShotcutAnimInTypeProperty "shotcut:animInType"
+#define kShotcutAnimOutTypeProperty "shotcut:animOutType"
 #define kShotcutMarkersProperty "shotcut:markers"
 #define kShotcutGroupProperty "shotcut:group"
 // Shotcut's VUI (video user interface) components set this so that glwidget can
@@ -78,6 +80,7 @@
 #define kShotcutProjectProcessingMode "shotcut:processingMode"
 #define kShotcutProjectTargetLoudnessProperty "shotcut:targetLoudness"
 #define kShotcutColorTransfer "shotcut:colorTransfer"
+#define kShotcutProjectTonemapping "shotcut:tonemapping"
 #define kShotcutDuckEnabledProperty "shotcut:duck_enabled"
 #define kShotcutDuckThresholdProperty "shotcut:duck_threshold"
 

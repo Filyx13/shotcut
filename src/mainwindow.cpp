@@ -20,6 +20,7 @@
 
 #include "Logger.h"
 #include "actions.h"
+#include "api/apidocs.h"
 #include "autosavefile.h"
 #include "commands/playlistcommands.h"
 #include "controllers/filtercontroller.h"
@@ -55,6 +56,7 @@
 #include "jobqueue.h"
 #include "jobs/screencapturejob.h"
 #include "mcp/mcpserver.h"
+#include "metalpreview.h"
 #include "models/audiolevelstask.h"
 #include "models/keyframesmodel.h"
 #include "models/motiontrackermodel.h"
@@ -69,6 +71,7 @@
 #include "shotcut_mlt_properties.h"
 #include "util.h"
 #include "videowidget.h"
+#include "vulkanpreview.h"
 #include "widgets/alsawidget.h"
 #include "widgets/avformatproducerwidget.h"
 #include "widgets/avfoundationproducerwidget.h"
@@ -159,6 +162,7 @@ static QNetworkRequest versionCheckRequest()
 MainWindow::MainWindow()
     : QMainWindow(0)
     , ui(new Ui::MainWindow)
+    , m_encodeDock(nullptr)
     , m_isKKeyPressed(false)
     , m_keyerGroup(0)
     , m_previewScaleGroup(0)
@@ -503,7 +507,7 @@ void MainWindow::setupAndConnectDocks()
     connect(m_playlistDock->model(), SIGNAL(modified()), this, SLOT(onPlaylistModified()));
     connect(m_playlistDock->model(), SIGNAL(loaded()), this, SLOT(onPlaylistLoaded()));
     connect(this, SIGNAL(producerOpened()), m_playlistDock, SLOT(onProducerOpened()));
-    if (!Settings.playerGPU())
+    if (!Settings.isMovit())
         connect(m_playlistDock->model(), SIGNAL(loaded()), this, SLOT(updateThumbnails()));
     connect(m_player, &Player::inChanged, m_playlistDock, &PlaylistDock::onInChanged);
     connect(m_player, &Player::outChanged, m_playlistDock, &PlaylistDock::onOutChanged);
@@ -597,7 +601,6 @@ void MainWindow::setupAndConnectDocks()
     ui->menuEdit->addAction(Actions["timelineCutAction"]);
     ui->menuEdit->addAction(Actions["timelineCopyAction"]);
     ui->menuEdit->addAction(Actions["timelinePasteAction"]);
-    ui->menuTimeline->addAction(Actions["timelineSnapAction"]);
     ui->menuTimeline->addAction(Actions["timelineSnapAction"]);
     ui->menuTimeline->addAction(Actions["timelineScrubDragAction"]);
     ui->menuTimeline->addAction(Actions["timelineRippleAction"]);
@@ -1184,6 +1187,32 @@ void MainWindow::setupSettingsMenu()
     if (ui->actionLinear10bitCpu->isVisible())
         ui->actionLinear10bitCpu->setData(ShotcutSettings::Linear10Cpu);
     ui->actionLinear10bitGpuCpu->setData(ShotcutSettings::Linear10GpuCpu);
+    bool offerLinearVulkan = false;
+#if defined(SHOTCUT_VULKAN_PREVIEW) || defined(SHOTCUT_METAL_VULKAN_PREVIEW)
+    {
+        std::unique_ptr<Mlt::Properties> placeboFilters(MLT.repository()->filters());
+        offerLinearVulkan = placeboFilters && placeboFilters->get_data("placebo.render");
+#ifdef SHOTCUT_METAL_VULKAN_PREVIEW
+        offerLinearVulkan = offerLinearVulkan && MetalPreview::available();
+#endif
+    }
+#endif
+    if (offerLinearVulkan) {
+        auto *linearGpuMenu = new QMenu(tr("Linear 10-bit GPU/CPU (Experimental)"), this);
+        ui->menuProcessingMode->insertMenu(ui->actionLinear10bitGpuCpu, linearGpuMenu);
+        ui->menuProcessingMode->removeAction(ui->actionLinear10bitGpuCpu);
+        ui->actionLinearVulkan->setText(tr("Vulkan (New)"));
+        ui->actionLinearVulkan->setData(ShotcutSettings::LinearVulkan);
+        ui->actionLinear10bitGpuCpu->setText(tr("OpenGL (Deprecated)"));
+        linearGpuMenu->addAction(ui->actionLinearVulkan);
+        linearGpuMenu->addAction(ui->actionLinear10bitGpuCpu);
+    } else {
+        ui->actionLinearVulkan->setVisible(false);
+        if (Settings.processingMode() == ShotcutSettings::LinearVulkan) {
+            LOG_WARNING() << "LinearVulkan is not available; leaving LinearVulkan";
+            Settings.setProcessingMode(ShotcutSettings::Native8Cpu);
+        }
+    }
     if (ui->actionNative8bitCpu->isVisible())
         group->addAction(ui->actionNative8bitCpu);
     if (ui->actionNative10bitCpu->isVisible())
@@ -1192,6 +1221,8 @@ void MainWindow::setupSettingsMenu()
         group->addAction(ui->actionLinear10bitCpu);
     if (ui->actionLinear10bitGpuCpu->isVisible())
         group->addAction(ui->actionLinear10bitGpuCpu);
+    if (ui->actionLinearVulkan->isVisible())
+        group->addAction(ui->actionLinearVulkan);
     for (auto a : group->actions()) {
         const auto mode = (ShotcutSettings::ProcessingMode) a->data().toInt();
         if (Settings.processingMode() == mode) {
@@ -1206,15 +1237,34 @@ void MainWindow::setupSettingsMenu()
         if (oldMode == newMode)
             return;
         LOG_INFO() << "Processing Mode" << oldMode << "->" << newMode;
-        if (newMode == ShotcutSettings::Linear10GpuCpu) {
-            QMessageBox
-                dialog(QMessageBox::Warning,
-                       qApp->applicationName(),
-                       tr("GPU processing is experimental and does not work on all computers. "
+        const bool oldGpu = oldMode == ShotcutSettings::Linear10GpuCpu
+                            || oldMode == ShotcutSettings::LinearVulkan;
+        const bool newGpu = newMode == ShotcutSettings::Linear10GpuCpu
+                            || newMode == ShotcutSettings::LinearVulkan;
+        if (oldGpu || newGpu) {
+            const auto icon = (newMode == ShotcutSettings::Linear10GpuCpu)
+                                  ? QMessageBox::Warning
+                                  : QMessageBox::Information;
+            QString text;
+            if (newMode == ShotcutSettings::Linear10GpuCpu) {
+                text = tr("GPU processing is experimental and does not work on all computers. "
                           "Plan to do some testing after turning this on.\n\n"
-                          "Do you want to enable GPU processing and restart Shotcut?"),
-                       QMessageBox::No | QMessageBox::Yes,
-                       this);
+                          "Do you want to enable GPU processing and restart Shotcut?");
+            } else if (oldGpu && newGpu) {
+                text = tr("Shotcut must restart to change GPU processing.\n"
+                          "Change the processing mode and restart?");
+            } else if (newMode == ShotcutSettings::LinearVulkan) {
+                text = tr("Shotcut must restart to enable Vulkan GPU processing.\n"
+                          "Change the processing mode and restart?");
+            } else {
+                text = tr("Shotcut must restart to disable GPU processing.\n"
+                          "Disable GPU processing and restart?");
+            }
+            QMessageBox dialog(icon,
+                               qApp->applicationName(),
+                               text,
+                               QMessageBox::No | QMessageBox::Yes,
+                               this);
             dialog.setDefaultButton(QMessageBox::Yes);
             dialog.setEscapeButton(QMessageBox::No);
             dialog.setWindowModality(QmlApplication::dialogModality());
@@ -1230,27 +1280,42 @@ void MainWindow::setupSettingsMenu()
                     break;
                 }
             }
-        } else if (oldMode == ShotcutSettings::Linear10GpuCpu) {
-            QMessageBox dialog(QMessageBox::Information,
-                               qApp->applicationName(),
-                               tr("Shotcut must restart to disable GPU processing.\n"
-                                  "Disable GPU processing and restart?"),
-                               QMessageBox::No | QMessageBox::Yes,
-                               this);
-            dialog.setDefaultButton(QMessageBox::Yes);
-            dialog.setEscapeButton(QMessageBox::No);
-            dialog.setWindowModality(QmlApplication::dialogModality());
-            dialog.adjustSize();
-            if (dialog.exec() == QMessageBox::Yes) {
-                Settings.setProcessingMode(newMode);
-                m_exitCode = EXIT_RESTART;
-                QApplication::closeAllWindows();
-            }
-            ui->actionLinear10bitGpuCpu->setChecked(true);
         } else {
-            setProcessingMode((ShotcutSettings::ProcessingMode) action->data().toInt());
+            setProcessingMode(newMode);
         }
     });
+
+    if (Settings.processingMode() == ShotcutSettings::LinearVulkan) {
+        auto *toneMappingMenu = new QMenu(tr("Tone Mapping"), ui->menuSettings);
+        ui->menuSettings->insertMenu(ui->menuAudioChannels->menuAction(), toneMappingMenu);
+        m_toneMappingGroup = new QActionGroup(this);
+        const QPair<QString, QString> curves[] = {
+            {tr("Auto"), QStringLiteral("auto")},
+            {tr("Spline"), QStringLiteral("spline")},
+            {QStringLiteral("BT.2390"), QStringLiteral("bt.2390")},
+            {QStringLiteral("BT.2446A"), QStringLiteral("bt.2446a")},
+            {tr("Hable"), QStringLiteral("hable")},
+            {tr("Mobius"), QStringLiteral("mobius")},
+            {tr("Reinhard"), QStringLiteral("reinhard")},
+            {tr("Clip (none)"), QStringLiteral("clip")},
+        };
+        for (const auto &entry : curves) {
+            QAction *action = toneMappingMenu->addAction(entry.first);
+            action->setCheckable(true);
+            action->setData(entry.second);
+            m_toneMappingGroup->addAction(action);
+        }
+        connect(m_toneMappingGroup, &QActionGroup::triggered, this, [this](QAction *action) {
+            const QString method = action->data().toString();
+            const bool changed = method != MLT.tonemapping();
+            Settings.setPlayerTonemapping(method);
+            setTonemapping(method);
+            if (changed
+                && (isMultitrackValid() || (playlist() && playlist()->count() > 0)
+                    || !m_currentFile.isEmpty() || MLT.isProjectProducer(MLT.producer())))
+                setWindowModified(true);
+        });
+    }
 
     group = new QActionGroup(this);
     group->addAction(ui->actionChannels1);
@@ -1466,7 +1531,8 @@ void MainWindow::setupSettingsMenu()
     connect(m_profileGroup, SIGNAL(triggered(QAction *)), this, SLOT(onProfileTriggered(QAction *)));
     updateDecklinkActions();
 
-    // Use Old Video Output
+    // Use Old Video Output. Visibility is decided with Display Method below.
+    // LinearVulkan forces the new output. The saved choice is kept.
     auto *oldVideoOutputAction = new QAction(tr("Use Old Video Output"), this);
     oldVideoOutputAction->setCheckable(true);
     oldVideoOutputAction->setChecked(Settings.playerOldVideoOutput());
@@ -1684,8 +1750,9 @@ void MainWindow::setupSettingsMenu()
     }
 #endif
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-    if (Settings.playerOldVideoOutput()) {
-        // Old video output requires OpenGL; hide the display method menu.
+    if (Settings.playerOldVideoOutput() || VulkanPreview::forcesVulkanSceneGraph()) {
+        // Old video output requires OpenGL. forcesVulkanSceneGraph() requires Vulkan.
+        // The display method is fixed in both cases.
         delete ui->menuDrawingMethod;
         ui->menuDrawingMethod = nullptr;
     } else {
@@ -1717,6 +1784,9 @@ void MainWindow::setupSettingsMenu()
     delete ui->menuDrawingMethod;
     ui->menuDrawingMethod = 0;
 #endif
+    // Same menu-setup pass as Display Method. LinearVulkan hides this item.
+    // Other modes show it. The menu is rebuilt on restart, so this is not live.
+    oldVideoOutputAction->setVisible(Settings.processingMode() != ShotcutSettings::LinearVulkan);
 
     // Setup the Graphics Adapter (GPU) selection menu. This is currently only
     // populated where index-based GPU selection is supported (Windows D3D RHI);
@@ -1808,21 +1878,25 @@ void MainWindow::setupOpenOtherMenu()
     ui->actionOpenOther2->setMenu(otherMenu);
     ui->menuNew->addSeparator();
 
+    const auto addNewGeneratorAction =
+        [&](const QString &label, const QString &objectName, const QString &generatorId) {
+            auto *action = ui->menuNew->addAction(label, this, SLOT(onOpenOtherTriggered()));
+            action->setObjectName(objectName);
+            action->setData(generatorId);
+            otherMenu->addAction(action);
+        };
+
     // populate the generators
     if (mltProducers->get_data("color")) {
-        ui->menuNew->addAction(tr("Color"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("color");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Color"), QStringLiteral("fileNewColor"), QStringLiteral("color"));
         if (mltProducers->get_data("qtext") && mltFilters->get_data("dynamictext")) {
-            ui->menuNew->addAction(tr("Text"), this, SLOT(onOpenOtherTriggered()))
-                ->setObjectName("text");
-            otherMenu->addAction(ui->menuNew->actions().constLast());
+            addNewGeneratorAction(tr("Text"), QStringLiteral("fileNewText"), QStringLiteral("text"));
         }
     }
     if (mltProducers->get_data("glaxnimate")) {
-        ui->menuNew->addAction(tr("Drawing/Animation"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("glaxnimate");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Drawing/Animation"),
+                              QStringLiteral("fileNewGlaxnimate"),
+                              QStringLiteral("glaxnimate"));
 
         ui->menuView->addAction(m_elementsDock->toggleViewAction());
         ui->menuNew->addAction(tr("Elements"), this, SLOT(onElementsDockTriggered()));
@@ -1834,29 +1908,25 @@ void MainWindow::setupOpenOtherMenu()
 #endif
     otherMenu->addAction(ui->menuNew->actions().constLast());
     if (mltProducers->get_data("noise")) {
-        ui->menuNew->addAction(tr("Noise"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("noise");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Noise"), QStringLiteral("fileNewNoise"), QStringLiteral("noise"));
     }
     if (mltProducers->get_data("frei0r.test_pat_B")) {
-        ui->menuNew->addAction(tr("Color Bars"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("test_pat_B");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Color Bars"),
+                              QStringLiteral("fileNewTestPatB"),
+                              QStringLiteral("test_pat_B"));
     }
     if (mltProducers->get_data("tone")) {
-        ui->menuNew->addAction(tr("Audio Tone"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("tone");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Audio Tone"),
+                              QStringLiteral("fileNewTone"),
+                              QStringLiteral("tone"));
     }
     if (mltProducers->get_data("count")) {
-        ui->menuNew->addAction(tr("Count"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("count");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Count"), QStringLiteral("fileNewCount"), QStringLiteral("count"));
     }
     if (mltProducers->get_data("blipflash")) {
-        ui->menuNew->addAction(tr("Blip Flash"), this, SLOT(onOpenOtherTriggered()))
-            ->setObjectName("blipflash");
-        otherMenu->addAction(ui->menuNew->actions().constLast());
+        addNewGeneratorAction(tr("Blip Flash"),
+                              QStringLiteral("fileNewBlipflash"),
+                              QStringLiteral("blipflash"));
     }
 #if defined(EXTERNAL_LAUNCHERS)
     ui->actionScreenSnapshot->setVisible(true);
@@ -1929,32 +1999,43 @@ bool MainWindow::isCompatibleWithProcessingMode(MltXmlChecker &checker,
 {
     bool result = true;
     converted = false;
-    if (checker.needsGPU() && !Settings.playerGPU()) {
+    QString message;
+    if (checker.needsGPU() && !Settings.isMovit() && !Settings.isVulkan()) {
         LOG_INFO() << "file uses GPU but GPU not enabled";
-        QMessageBox dialog(
-            QMessageBox::Question,
-            qApp->applicationName(),
-            tr("The file you opened uses GPU processing, which is not enabled.\n"
-               "Do you want Shotcut to convert it for CPU? Conversion is an approximation.\n\n"
-               "If you choose Yes, Shotcut will create a copy of your project\n"
-               "with \"- Converted for CPU\" in the file name and open it."),
-            QMessageBox::No | QMessageBox::Yes,
-            this);
-        dialog.setWindowModality(QmlApplication::dialogModality());
-        dialog.setDefaultButton(QMessageBox::Yes);
-        dialog.setEscapeButton(QMessageBox::No);
-        if (dialog.exec() == QMessageBox::Yes)
-            converted = result = saveConvertedXmlFile(checker, fileName);
-        else
-            result = false;
-    } else if (checker.needsCPU() && Settings.playerGPU()) {
-        LOG_INFO() << "file uses GPU incompatible filters but GPU processing is enabled";
+        message = tr(
+            "The file you opened uses GPU processing, which is not enabled.\n"
+            "Do you want Shotcut to convert it for CPU? Conversion is an approximation.\n\n"
+            "If you choose Yes, Shotcut will create a copy of your project\n"
+            "with \"- Converted for CPU\" in the file name and open it.");
+    } else if (Settings.isMovit() && checker.needsVulkan()) {
+        LOG_INFO() << "file uses Vulkan but OpenGL GPU processing is enabled";
+        message = tr("The file you opened uses Vulkan processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for OpenGL?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for OpenGL\" in the file name and open it.");
+    } else if (Settings.isMovit() && checker.needsCPU()) {
+        LOG_INFO() << "file uses GPU incompatible filters but OpenGL GPU processing is enabled";
+        message = tr("The file you opened uses CPU processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for OpenGL?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for OpenGL\" in the file name and open it.");
+    } else if (Settings.isVulkan() && checker.needsMovit()) {
+        LOG_INFO() << "file uses OpenGL GPU processing but Vulkan processing is enabled";
+        message = tr("The file you opened uses OpenGL processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for Vulkan?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for Vulkan\" in the file name and open it.");
+    } else if (Settings.isVulkan() && checker.needsCPU()) {
+        LOG_INFO() << "file uses GPU incompatible filters but Vulkan processing is enabled";
+        message = tr("The file you opened uses CPU processing, which is not enabled.\n"
+                     "Do you want Shotcut to convert it for Vulkan?\n\n"
+                     "If you choose Yes, Shotcut will create a copy of your project\n"
+                     "with \"- Converted for Vulkan\" in the file name and open it.");
+    }
+    if (!message.isEmpty()) {
         QMessageBox dialog(QMessageBox::Question,
                            qApp->applicationName(),
-                           tr("The file you opened uses CPU processing, which is not enabled.\n"
-                              "Do you want Shotcut to convert it for GPU?\n\n"
-                              "If you choose Yes, Shotcut will create a copy of your project\n"
-                              "with \"- Converted for GPU\" in the file name and open it."),
+                           message,
                            QMessageBox::No | QMessageBox::Yes,
                            this);
         dialog.setWindowModality(QmlApplication::dialogModality());
@@ -1971,7 +2052,8 @@ bool MainWindow::isCompatibleWithProcessingMode(MltXmlChecker &checker,
 bool MainWindow::saveConvertedXmlFile(MltXmlChecker &checker, QString &fileName)
 {
     QFileInfo fi(fileName);
-    const auto convertedStr = Settings.playerGPU() ? tr("Converted for GPU")
+    const auto convertedStr = Settings.isVulkan()  ? tr("Converted for Vulkan")
+                              : Settings.isMovit() ? tr("Converted for OpenGL")
                                                    : tr("Converted for CPU");
     auto filename = QStringLiteral("%1/%2 - %3.%4")
                         .arg(fi.path(), fi.completeBaseName(), convertedStr, fi.suffix());
@@ -2212,6 +2294,31 @@ void MainWindow::setAudioChannels(int channels)
     emit audioChannelsChanged();
 }
 
+void MainWindow::setTonemapping(const QString &tonemapping)
+{
+    MLT.setTonemapping(tonemapping);
+    const QString method = MLT.tonemapping();
+    if (MLT.videoWidget())
+        MLT.videoWidget()->setProperty("tonemapping", method);
+    if (MLT.consumer() && Settings.processingMode() == ShotcutSettings::LinearVulkan
+        && qstrcmp(MLT.consumer()->get("tonemapping"), method.toLatin1().constData()) != 0) {
+        MLT.consumer()->set("tonemapping", method.toLatin1().constData());
+        MLT.refreshConsumer();
+    }
+    if (m_toneMappingGroup) {
+        bool matched = false;
+        for (QAction *action : m_toneMappingGroup->actions()) {
+            if (action->data().toString() == method) {
+                action->setChecked(true);
+                matched = true;
+                break;
+            }
+        }
+        if (!matched && !m_toneMappingGroup->actions().isEmpty())
+            m_toneMappingGroup->actions().first()->setChecked(true);
+    }
+}
+
 void MainWindow::setProcessingMode(ShotcutSettings::ProcessingMode mode)
 {
     LOG_DEBUG() << mode;
@@ -2231,6 +2338,9 @@ void MainWindow::setProcessingMode(ShotcutSettings::ProcessingMode mode)
         break;
     case ShotcutSettings::Linear10GpuCpu:
         ui->actionLinear10bitGpuCpu->setChecked(true);
+        break;
+    case ShotcutSettings::LinearVulkan:
+        ui->actionLinearVulkan->setChecked(true);
         break;
     }
     MLT.videoWidget()->setProperty("processing_mode", mode);
@@ -2478,6 +2588,7 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
         setWindowModified(modified);
         sourceUpdated();
         MLT.resetURL();
+        MLT.setTonemapping(Settings.playerTonemapping());
         // Return to automatic video mode if selected.
         if (m_profileGroup->checkedAction()
             && m_profileGroup->checkedAction()->data().toString().isEmpty())
@@ -2496,6 +2607,7 @@ bool MainWindow::open(QString url, const Mlt::Properties *properties, bool play,
         m_player->setPauseAfterOpen(!play || !MLT.isClip() || isNonSequenceImage);
 
         setAudioChannels(MLT.audioChannels());
+        setTonemapping(MLT.tonemapping());
         Mlt::Filter filter(MLT.profile(), "color_transform");
         if (filter.is_valid())
             setProcessingMode(MLT.processingMode());
@@ -2717,6 +2829,7 @@ void MainWindow::readPlayerSettings()
     auto isExternalPeripheral = !external.isEmpty() && !ok;
 
     setAudioChannels(Settings.playerAudioChannels());
+    setTonemapping(Settings.playerTonemapping());
 
     if (isExternalPeripheral) {
         ui->actionPreview360->setEnabled(false);
@@ -2909,6 +3022,37 @@ void MainWindow::setupActions()
     });
     Actions.add("analyzeFilters", action);
     ui->menuFile->insertAction(ui->actionShowProjectFolder, action);
+
+    action = new QAction(tr("API Documentation..."), this);
+    action->setObjectName("actionApiDocumentation");
+    connect(action, &QAction::triggered, this, [this]() {
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        if (cache.isEmpty()) {
+            LOG_ERROR() << "Cannot find a cache location for API documentation";
+            QMessageBox::critical(this,
+                                  qApp->applicationName(),
+                                  tr("Cannot find a location for the API documentation."));
+            return;
+        }
+        const QString directory = QDir(cache).filePath("scripting-api");
+        QString error;
+        if (!Shotcut::Api::generateDocumentation(":/docs/scripting-api.html.in", directory, error)) {
+            LOG_ERROR() << "API documentation generation failed:" << error;
+            QMessageBox::critical(this,
+                                  qApp->applicationName(),
+                                  tr("Failed to generate API documentation:\n%1").arg(error));
+            return;
+        }
+        const QString index = QDir(directory).filePath("index.html");
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(index))) {
+            LOG_ERROR() << "Failed to open API documentation:" << index;
+            QMessageBox::critical(this,
+                                  qApp->applicationName(),
+                                  tr("Failed to open API documentation:\n%1").arg(index));
+        }
+    });
+    ui->menuHelp->insertAction(ui->actionForum, action);
+    Actions.add("actionApiDocumentation", action, tr("Help"));
 
     Actions.loadFromMenu(ui->menuFile);
     Actions.loadFromMenu(ui->menuEdit);
@@ -3112,6 +3256,7 @@ void MainWindow::configureVideoWidget()
         MLT.videoWidget()->setProperty("rescale", "bicubic");
     else
         MLT.videoWidget()->setProperty("rescale", "hyper");
+    MLT.videoWidget()->setProperty("tonemapping", MLT.tonemapping());
     if (m_keyerGroup)
         MLT.videoWidget()->setProperty("keyer", m_keyerGroup->checkedAction()->data());
     MLT.videoWidget()->setProperty("decklinkHdrMaxCll", Settings.playerDecklinkHdrMaxCll());
@@ -3521,9 +3666,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
         if (m_exitCode != EXIT_RESET) {
             writeSettings();
         }
-        if (m_exitCode == EXIT_SUCCESS) {
-            MLT.stop();
-        } else {
+        MLT.stop();
+        if (m_exitCode != EXIT_SUCCESS) {
             if (multitrack())
                 m_timelineDock->model()->close();
             if (playlist())
@@ -3537,6 +3681,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
         // _Exit() skips destructors, so stop the local model server explicitly.
         m_coproducerDock->shutdown();
         emit aboutToShutDown();
+        // _Exit() below skips ~Controller(), where this would otherwise run.
+        Mlt::Controller::savePlaceboCache();
         if (m_exitCode == EXIT_SUCCESS) {
             QApplication::quit();
             LOG_DEBUG() << "end";
@@ -4070,6 +4216,7 @@ void MainWindow::onPlaylistClosed()
     setProfile(Settings.playerProfile());
     resetVideoModeMenu();
     setAudioChannels(Settings.playerAudioChannels());
+    setTonemapping(Settings.playerTonemapping());
     setCurrentFile("");
     setWindowModified(false);
     resetSourceUpdated();
@@ -4101,6 +4248,7 @@ void MainWindow::onMultitrackCreated()
 void MainWindow::onMultitrackClosed()
 {
     setAudioChannels(Settings.playerAudioChannels());
+    setTonemapping(Settings.playerTonemapping());
     setProfile(Settings.playerProfile());
     resetVideoModeMenu();
     setCurrentFile("");
@@ -4660,7 +4808,7 @@ void MainWindow::showUpgradePrompt()
 void MainWindow::on_actionRealtime_triggered(bool checked)
 {
     Settings.setPlayerRealtime(checked);
-    if (Settings.playerGPU())
+    if (Settings.isMovit())
         MLT.pause();
     if (MLT.consumer()) {
         MLT.consumerChanged();
@@ -4670,7 +4818,7 @@ void MainWindow::on_actionRealtime_triggered(bool checked)
 void MainWindow::on_actionProgressive_triggered(bool checked)
 {
     MLT.videoWidget()->setProperty("progressive", checked);
-    if (Settings.playerGPU())
+    if (Settings.isMovit())
         MLT.pause();
     if (MLT.consumer()) {
         MLT.profile().set_progressive(checked);
@@ -4795,7 +4943,7 @@ void MainWindow::processMultipleFiles()
         }
         m_multipleFilesLoading = false;
     }
-    if (m_isPlaylistLoaded && Settings.playerGPU()) {
+    if (m_isPlaylistLoaded && Settings.isMovit()) {
         updateThumbnails();
         m_isPlaylistLoaded = false;
     }
@@ -4877,6 +5025,10 @@ void MainWindow::onHdrPreviewToggled(bool checked)
                     &Mlt::VideoWidget::videoFrameReady,
                     m_hdrPreviewWindow,
                     &HdrPreviewWindow::pushFrame);
+            connect(videoWidget,
+                    &Mlt::VideoWidget::frameDisplayed,
+                    m_hdrPreviewWindow,
+                    &HdrPreviewWindow::noteDisplayedFrame);
             connect(videoWidget,
                     &Mlt::VideoWidget::hdrTransferChanged,
                     m_hdrPreviewWindow,
@@ -4995,7 +5147,7 @@ void MainWindow::onHdrPreviewToggled(bool checked)
         }
     }
     Settings.setPlayerHdrPreview(checked);
-    if (checked && Settings.playerGPU() && MLT.producer()) {
+    if (checked && Settings.isMovit() && MLT.producer()) {
         if (confirmRestartExternalMonitor()) {
             m_exitCode = EXIT_RESTART;
             QApplication::closeAllWindows();
@@ -5018,7 +5170,7 @@ void MainWindow::onExternalTriggered(QAction *action)
     }
     bool isExternal = !action->data().toString().isEmpty();
     QString profile = Settings.playerProfile();
-    if (Settings.playerGPU() && MLT.producer() && Settings.playerExternal() != action->data()) {
+    if (Settings.isMovit() && MLT.producer() && Settings.playerExternal() != action->data()) {
         if (confirmRestartExternalMonitor()) {
             Settings.setPlayerExternal(action->data().toString());
             if (isExternal && profile.isEmpty()) {
@@ -5157,7 +5309,7 @@ void MainWindow::onDecklinkHdrMetadataTriggered()
     const int maxLuminance = maxLumSpin->value();
     const double minLuminance = minLumSpin->value();
 
-    if (Settings.playerGPU() && MLT.producer()) {
+    if (Settings.isMovit() && MLT.producer()) {
         if (!confirmRestartExternalMonitor())
             return;
         Settings.setPlayerDecklinkHdrMaxCll(maxCll);
@@ -5187,7 +5339,7 @@ void MainWindow::onKeyerTriggered(QAction *action)
 {
     LOG_DEBUG() << action->data().toString();
     MLT.videoWidget()->setProperty("keyer", action->data());
-    if (Settings.playerGPU() && MLT.producer()) {
+    if (Settings.isMovit() && MLT.producer()) {
         if (confirmRestartExternalMonitor()) {
             Settings.setPlayerKeyerMode(action->data().toInt());
             m_exitCode = EXIT_RESTART;
@@ -5826,7 +5978,7 @@ void MainWindow::onVideoWidgetImageReady()
     auto *videoWidget = qobject_cast<Mlt::VideoWidget *>(MLT.videoWidget());
     QImage image = videoWidget->image();
     disconnect(videoWidget, SIGNAL(imageReady()), this, nullptr);
-    if (Settings.playerGPU() || Settings.playerPreviewScale()) {
+    if (Settings.isMovit() || Settings.playerPreviewScale()) {
         MLT.setPreviewScale(Settings.playerPreviewScale());
     }
     if (!image.isNull()
@@ -6355,7 +6507,7 @@ void MainWindow::onOpenOtherFinished(int result)
 
     if (QDialog::Rejected == result || !m_producerWidget)
         return;
-    if (AbstractProducerWidget::isDevice(m_producerWidget.get()) && !Settings.playerGPU())
+    if (AbstractProducerWidget::isDevice(m_producerWidget.get()) && !Settings.isMovit())
         closeProducer();
 
     const auto name = m_producerWidget->objectName();
@@ -6403,27 +6555,31 @@ void MainWindow::onOpenOtherFinished(int result)
 
 void MainWindow::onOpenOtherTriggered()
 {
-    if (sender()->objectName() == "color")
+    const auto *action = qobject_cast<const QAction *>(sender());
+    const QString name = (action && !action->data().isNull())
+                             ? action->data().toString()
+                             : (sender() ? sender()->objectName() : QString());
+    if (name == "color")
         onOpenOtherTriggered(new ColorProducerWidget(this));
-    else if (sender()->objectName() == "text")
+    else if (name == "text")
         onOpenOtherTriggered(new TextProducerWidget(this));
-    else if (sender()->objectName() == "glaxnimate")
+    else if (name == "glaxnimate")
         onOpenOtherTriggered(new GlaxnimateProducerWidget(this));
-    else if (sender()->objectName() == "noise")
+    else if (name == "noise")
         onOpenOtherTriggered(new NoiseWidget(this));
-    else if (sender()->objectName() == "ising0r")
+    else if (name == "ising0r")
         onOpenOtherTriggered(new IsingWidget(this));
-    else if (sender()->objectName() == "lissajous0r")
+    else if (name == "lissajous0r")
         onOpenOtherTriggered(new LissajousWidget(this));
-    else if (sender()->objectName() == "plasma")
+    else if (name == "plasma")
         onOpenOtherTriggered(new PlasmaWidget(this));
-    else if (sender()->objectName() == "test_pat_B")
+    else if (name == "test_pat_B")
         onOpenOtherTriggered(new ColorBarsWidget(this));
-    else if (sender()->objectName() == "tone")
+    else if (name == "tone")
         onOpenOtherTriggered(new ToneProducerWidget(this));
-    else if (sender()->objectName() == "count")
+    else if (name == "count")
         onOpenOtherTriggered(new CountProducerWidget(this));
-    else if (sender()->objectName() == "blipflash")
+    else if (name == "blipflash")
         onOpenOtherTriggered(new BlipProducerWidget(this));
 }
 
@@ -6472,7 +6628,7 @@ void MainWindow::on_actionClearRecentOnExit_toggled(bool arg1)
 
 void MainWindow::onSceneGraphInitialized()
 {
-    if (Settings.playerGPU() && Settings.playerWarnGPU()) {
+    if (Settings.isMovit() && Settings.playerWarnGPU()) {
         QMessageBox
             dialog(QMessageBox::Warning,
                    qApp->applicationName(),

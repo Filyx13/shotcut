@@ -18,11 +18,15 @@
 #include "ConsoleAppender.h"
 #include "FileAppender.h"
 #include "Logger.h"
+#include "api/apidocs.h"
 #include "gpuinfo.h"
 #include "mainwindow.h"
 #include "settings.h"
+#include "util.h"
+#include "vulkanpreview.h"
 
 #include <framework/mlt_log.h>
+#include <optional>
 #include <QCommandLineParser>
 #include <QElapsedTimer>
 #include <QFile>
@@ -61,11 +65,50 @@ constexpr const auto kStartupHangTimeoutMs = 240000;
 constexpr const auto kStartupReadyMarker = "[Info   ] Shotcut window shown";
 
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-static QString s_qpaPlatformNote;
+struct QpaPlatformOverride
+{
+    QString note;
+    bool overridden = false;
+    std::optional<QByteArray> original;
+
+    void applyForVulkan(int argc, char **argv);
+    void restore()
+    {
+        if (!overridden)
+            return;
+        if (original)
+            ::qputenv("QT_QPA_PLATFORM", *original);
+        else
+            ::qunsetenv("QT_QPA_PLATFORM");
+        overridden = false;
+    }
+};
+static QpaPlatformOverride s_qpaPlatformOverride;
+
+// ShotcutSettings is not available yet: this runs before QCoreApplication.
+static bool vulkanFromSettings(QSettings &settings, QString *detail)
+{
+    const bool oldVideoOutput
+        = settings.value(QStringLiteral("player/oldVideoOutput"), false).toBool();
+    const int processingMode
+        = settings.value(QStringLiteral("processingMode"), int(ShotcutSettings::Native8Cpu)).toInt();
+    const int drawMethod = settings.value(QStringLiteral("opengl"), Qt::AA_UseDesktopOpenGL).toInt();
+    if (VulkanPreview::sceneGraphIsVulkan(oldVideoOutput, processingMode, drawMethod)) {
+        if (VulkanPreview::forcesVulkanSceneGraph(processingMode))
+            *detail = QStringLiteral("processingMode=LinearVulkan from %1").arg(settings.fileName());
+        else
+            *detail = QStringLiteral("opengl=%1 from %2").arg(drawMethod).arg(settings.fileName());
+        return true;
+    }
+    *detail = QStringLiteral("opengl=%1 from %2").arg(drawMethod).arg(settings.fileName());
+    // Old video output forces OpenGL, but a saved Vulkan display method
+    // still selects the XWayland platform.
+    return oldVideoOutput && drawMethod == QSGRendererInterface::Vulkan;
+}
 
 // Read the stored drawing method before QApplication exists (the QPA platform
-// plugin must be chosen before that). This duplicates the settings file lookup
-// done by ShotcutSettings because that singleton requires QCoreApplication.
+// plugin must be chosen before that). LinearVulkan selects Vulkan even when
+// the saved old video output is on. That option is forced off in this mode.
 static bool isVulkanDrawMethod(int argc, char **argv, QString *detail)
 {
     if (::qgetenv("QSG_RHI_BACKEND").toLower() == QByteArrayLiteral("vulkan")) {
@@ -89,17 +132,45 @@ static bool isVulkanDrawMethod(int argc, char **argv, QString *detail)
                            QStringLiteral("Meltytech"),
                            QStringLiteral("Shotcut"));
         appDataDir = settings.value(QStringLiteral("appdatadir")).toString();
-        if (appDataDir.isEmpty() || !QFile::exists(appDataDir + QStringLiteral("/shotcut.ini"))) {
-            const int value
-                = settings.value(QStringLiteral("opengl"), Qt::AA_UseDesktopOpenGL).toInt();
-            *detail = QStringLiteral("opengl=%1 from %2").arg(value).arg(settings.fileName());
-            return value == QSGRendererInterface::Vulkan;
-        }
+        if (appDataDir.isEmpty() || !QFile::exists(appDataDir + QStringLiteral("/shotcut.ini")))
+            return vulkanFromSettings(settings, detail);
     }
     QSettings settings(appDataDir + QStringLiteral("/shotcut.ini"), QSettings::IniFormat);
-    const int value = settings.value(QStringLiteral("opengl"), Qt::AA_UseDesktopOpenGL).toInt();
-    *detail = QStringLiteral("opengl=%1 from %2").arg(value).arg(settings.fileName());
-    return value == QSGRendererInterface::Vulkan;
+    return vulkanFromSettings(settings, detail);
+}
+
+void QpaPlatformOverride::applyForVulkan(int argc, char **argv)
+{
+    // QtWayland does not draw its client-side window decorations (title bar,
+    // resize borders) on a Vulkan surface, so a Wayland session using the Vulkan
+    // drawing method gets an undecorated window. Use XWayland instead, where the
+    // decorations are drawn by the X11 window manager and Vulkan still works.
+    // This must happen before QApplication is constructed.
+    if (::qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
+        original = ::qgetenv("QT_QPA_PLATFORM");
+    else
+        original.reset();
+    const QByteArray platformEnv = original.value_or(QByteArray()).toLower();
+    // QT_QPA_PLATFORM may be a ';'-separated preference list, e.g. "wayland;xcb".
+    const bool isWayland
+        = platformEnv.isEmpty()
+              ? (::qgetenv("XDG_SESSION_TYPE").toLower() == QByteArrayLiteral("wayland")
+                 || ::qEnvironmentVariableIsSet("WAYLAND_DISPLAY"))
+              : platformEnv.split(';').constFirst().startsWith(QByteArrayLiteral("wayland"));
+    const bool hasX11 = ::qEnvironmentVariableIsSet("DISPLAY");
+    QString drawMethodDetail;
+    const bool isVulkan = isVulkanDrawMethod(argc, argv, &drawMethodDetail);
+    note = QStringLiteral("QT_QPA_PLATFORM=\"%1\" wayland=%2 x11=%3 %4")
+               .arg(QString::fromLocal8Bit(platformEnv))
+               .arg(isWayland)
+               .arg(hasX11)
+               .arg(drawMethodDetail);
+    if (isWayland && isVulkan && hasX11) {
+        ::qputenv("QT_QPA_PLATFORM", "xcb");
+        overridden = true;
+        note.append(QStringLiteral(" - using XWayland because Wayland has no window decorations "
+                                   "with Vulkan"));
+    }
 }
 #endif
 
@@ -171,6 +242,12 @@ public:
     Application(int &argc, char **argv)
         : QApplication(argc, argv)
     {
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
+        // Restore QT_QPA_PLATFORM now that QApplication has loaded its platform plugin,
+        // so child processes (e.g. Flatpak apps like Glaxnimate, xdg-open, or a restarted
+        // Shotcut) do not inherit our XWayland override.
+        s_qpaPlatformOverride.restore();
+#endif
         auto appPath = applicationDirPath();
         QDir dir(appPath);
 
@@ -280,8 +357,7 @@ public:
             if (!args.isEmpty())
                 args.removeFirst();
             args.removeAll("--glaxnimate");
-            QProcess child;
-            if (child.startDetached(Settings.glaxnimatePath(), args))
+            if (Util::startDetached(Settings.glaxnimatePath(), args))
                 ::exit(EXIT_SUCCESS);
         }
 
@@ -410,6 +486,12 @@ protected:
 
 int main(int argc, char **argv)
 {
+    // Documentation uses only meta-objects, not the GUI or media engine.
+    if (argc > 1
+        && (!qstrcmp(argv[1], "--check-api-docs") || !qstrcmp(argv[1], "--generate-api-docs"))) {
+        QCoreApplication app(argc, argv);
+        return Shotcut::Api::runDocumentationCommand(app.arguments());
+    }
 #if defined(Q_OS_WIN) && defined(QT_DEBUG)
     // Attach to a parent console for console logging.
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {
@@ -486,34 +568,7 @@ int main(int argc, char **argv)
 #endif
 
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MAC)
-    // QtWayland does not draw its client-side window decorations (title bar,
-    // resize borders) on a Vulkan surface, so a Wayland session using the Vulkan
-    // drawing method gets an undecorated window. Use XWayland instead, where the
-    // decorations are drawn by the X11 window manager and Vulkan still works.
-    // This must happen before QApplication is constructed.
-    {
-        const QByteArray platformEnv = ::qgetenv("QT_QPA_PLATFORM").toLower();
-        // QT_QPA_PLATFORM may be a ';'-separated preference list, e.g. "wayland;xcb".
-        const bool isWayland
-            = platformEnv.isEmpty()
-                  ? (::qgetenv("XDG_SESSION_TYPE").toLower() == QByteArrayLiteral("wayland")
-                     || ::qEnvironmentVariableIsSet("WAYLAND_DISPLAY"))
-                  : platformEnv.split(';').constFirst().startsWith(QByteArrayLiteral("wayland"));
-        const bool hasX11 = ::qEnvironmentVariableIsSet("DISPLAY");
-        QString drawMethodDetail;
-        const bool isVulkan = isVulkanDrawMethod(argc, argv, &drawMethodDetail);
-        s_qpaPlatformNote = QStringLiteral("QT_QPA_PLATFORM=\"%1\" wayland=%2 x11=%3 %4")
-                                .arg(QString::fromLocal8Bit(platformEnv))
-                                .arg(isWayland)
-                                .arg(hasX11)
-                                .arg(drawMethodDetail);
-        if (isWayland && isVulkan && hasX11) {
-            ::qputenv("QT_QPA_PLATFORM", "xcb");
-            s_qpaPlatformNote.append(
-                QStringLiteral(" - using XWayland because Wayland has no window decorations "
-                               "with Vulkan"));
-        }
-    }
+    s_qpaPlatformOverride.applyForVulkan(argc, argv);
 #endif
 
     Application a(argc, argv);
@@ -559,14 +614,19 @@ int main(int argc, char **argv)
             QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
             QCoreApplication::setAttribute(Qt::AA_UseDesktopOpenGL);
             QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
-        } else if (Settings.drawMethod() == QSGRendererInterface::Vulkan) {
+        } else if (VulkanPreview::sceneGraphIsVulkan(Settings.playerOldVideoOutput(),
+                                                     Settings.processingMode(),
+                                                     Settings.drawMethod())) {
             QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
-        } else if (::qgetenv("QSG_RHI_BACKEND").toLower() != QByteArrayLiteral("vulkan")) {
+        } else {
             QCoreApplication::setAttribute(Qt::AA_DontCreateNativeWidgetSiblings);
         }
         LOG_INFO() << "Linux version" << QSysInfo::productVersion();
-        LOG_INFO() << "QPA platform =" << a.platformName() << "-" << s_qpaPlatformNote;
+        LOG_INFO() << "QPA platform =" << a.platformName() << "-" << s_qpaPlatformOverride.note;
 #endif
+        // Linear 16-bit GPU selects Vulkan here, before the first window.
+        // A safe-mode restart passes OpenGL and graphicsBackend() keeps it.
+        VulkanPreview::applyGraphicsApi();
         LOG_INFO() << "number of logical cores =" << QThread::idealThreadCount();
         LOG_INFO() << "locale =" << QLocale();
         LOG_INFO() << "install dir =" << a.applicationDirPath();
@@ -619,6 +679,8 @@ int main(int argc, char **argv)
         MainWindow::changeTheme(Settings.theme());
         QQuickStyle::setStyle("Fusion");
 
+        VulkanPreview::publishAdapter();
+
         a.mainWindow = &MAIN;
         // Tell the watchdog parent process (if any) that startup got far enough to show a window.
         QObject::connect(a.mainWindow, &MainWindow::windowShown, []() {
@@ -627,8 +689,18 @@ int main(int argc, char **argv)
         });
         if (!a.appDirArg.isEmpty())
             a.mainWindow->hideSetDataDirectory();
-        if (Settings.drawMethod() != QSGRendererInterface::Vulkan)
+        if (QQuickWindow::graphicsApi() != QSGRendererInterface::Vulkan)
             a.mainWindow->setProperty("windowOpacity", 0.0);
+        // The embedded player is a QQuickWidget. Its scene graph adopts the
+        // top-level widget's VkDevice, so that device has to be created with
+        // the external-memory extensions and the placebo GPU.
+        if (VulkanPreview::usesSceneGraph()) {
+            // The device index has to be published before the native window
+            // is created. Creating the window can build the backing-store device.
+            VulkanPreview::prepareCompositor(nullptr);
+            a.mainWindow->winId();
+            VulkanPreview::prepareCompositor(a.mainWindow->windowHandle());
+        }
         a.mainWindow->show();
         a.processEvents();
         a.mainWindow->setFullScreen(a.isFullScreen);
@@ -756,8 +828,8 @@ int main(int argc, char **argv)
             return {timer.elapsed(), hung};
         };
 
-        const auto firstRun = runChildAndWait(
-            (qEnvironmentVariableIsSet("QSG_RHI_BACKEND") ? qgetenv("QSG_RHI_BACKEND") : "d3d11"));
+        const QByteArray graphicsBackend = VulkanPreview::graphicsBackend();
+        const auto firstRun = runChildAndWait(graphicsBackend.constData());
         const bool firstRunCrashed = QProcess::CrashExit == child.exitStatus() || child.exitCode();
         if (firstRun.hung || (firstRunCrashed && firstRun.elapsedMs <= kWatchdogTimeoutMs)) {
             LOG_WARNING() << (firstRun.hung

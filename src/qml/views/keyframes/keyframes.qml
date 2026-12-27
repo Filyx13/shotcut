@@ -39,6 +39,8 @@ Rectangle {
     signal rightClicked
     signal keyframeRightClicked
     signal clipRightClicked
+    signal animateInRightClicked
+    signal animateOutRightClicked
 
     function snapToDevicePixel(value) {
         var dpr = Screen.devicePixelRatio;
@@ -205,6 +207,10 @@ Rectangle {
         Item {
             id: tracksArea
 
+            function isOverPlayhead(x) {
+                return playhead.visible && x >= playhead.x && x <= playhead.x + playhead.width;
+            }
+
             width: root.width - headerWidth
             height: root.height
             focus: true
@@ -213,6 +219,8 @@ Rectangle {
                 id: tracksAreaMouse
 
                 property bool skim: false
+
+                onSkimChanged: application.setScrubbing(skim)
 
                 // This provides skimming and continuous scrubbing at the left/right edges.
                 anchors.fill: parent
@@ -254,12 +262,13 @@ Rectangle {
                     }
                 }
                 onReleased: skim = false
+                onCanceled: skim = false
                 onExited: skim = false
                 onPositionChanged: mouse => {
                     if (mouse.modifiers === (Qt.ShiftModifier | Qt.AltModifier) || mouse.buttons === Qt.LeftButton) {
+                        skim = true;
                         producer.position = (tracksFlickable.contentX + mouse.x) / timeScale;
                         bubbleHelp.hide();
-                        skim = true;
                     } else {
                         skim = false;
                     }
@@ -281,13 +290,15 @@ Rectangle {
             }
 
             MouseArea {
+                id: tracksAreaMiddleMouse
+
                 property real startX: mouseX
                 property real startY: mouseY
 
                 // This provides drag-scrolling the timeline with the middle mouse button.
                 anchors.fill: parent
                 acceptedButtons: Qt.MiddleButton
-                cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                cursorShape: drag.active ? Qt.ClosedHandCursor : tracksArea.isOverPlayhead(tracksAreaMouse.mouseX) ? Qt.SizeHorCursor : Qt.ArrowCursor
                 drag.axis: Drag.XAndYAxis
                 drag.filterChildren: true
                 onPressed: mouse => {
@@ -391,6 +402,7 @@ Rectangle {
                                         hash: producer.hash
                                         speed: producer.speed
                                         outThumbnailVisible: false
+                                        defaultCursorShape: tracksAreaMiddleMouse.cursorShape
                                         onRightClicked: root.clipRightClicked()
                                         onOutPointChanged: generateWaveform()
                                     }
@@ -406,9 +418,12 @@ Rectangle {
                                         outPoint: filter !== null ? filter.out : 0
                                         animateIn: filter !== null ? filter.animateIn : 0
                                         animateOut: filter !== null ? filter.animateOut : 0
+                                        animateInType: filter !== null ? filter.animateInType : Shotcut.KeyframesModel.LinearInterpolation
+                                        animateOutType: filter !== null ? filter.animateOutType : Shotcut.KeyframesModel.LinearInterpolation
                                         height: trackRoot.height
                                         hash: producer.hash
                                         speed: producer.speed
+                                        defaultCursorShape: tracksAreaMiddleMouse.cursorShape
                                         onTrimmingIn: (clip, delta, mouse) => {
                                             var n = filter.in + delta;
                                             if (delta !== 0 && n >= producer.in && n <= filter.out) {
@@ -436,6 +451,8 @@ Rectangle {
                                         }
                                         onTrimmedOut: bubbleHelp.hide()
                                         onRightClicked: root.clipRightClicked()
+                                        onAnimateInRightClicked: root.animateInRightClicked()
+                                        onAnimateOutRightClicked: root.animateOutRightClicked()
                                     }
 
                                     KeyframeClip {
@@ -451,6 +468,7 @@ Rectangle {
                                         hash: producer.hash
                                         speed: producer.speed
                                         inThumbnailVisible: false
+                                        defaultCursorShape: tracksAreaMiddleMouse.cursorShape
                                         onRightClicked: root.clipRightClicked()
                                         onInPointChanged: generateWaveform()
                                     }

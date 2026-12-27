@@ -36,12 +36,15 @@ MeltJob::MeltJob(const QString &name,
                  const QString &xml,
                  int frameRateNum,
                  int frameRateDen,
-                 QThread::Priority priority)
+                 QThread::Priority priority,
+                 bool useHardwareDecoder)
     : AbstractJob(name, priority)
     , m_isStreaming(false)
     , m_previousPercent(0)
     , m_currentFrame(0)
     , m_useMultiConsumer(false)
+    , m_attachPlacebo(false)
+    , m_useHardwareDecoder(useHardwareDecoder)
 {
     setTarget(name);
     if (!xml.isEmpty()) {
@@ -132,6 +135,15 @@ void MeltJob::start()
     args << "-verbose";
     args << "-progress2";
     args << "-abort";
+    // melt publishes the shared Vulkan device when any argument starts with
+    // "placebo.". A clip-only XML has no placebo service, so the avformat
+    // producer would open before a device exists. "-attach" is parsed before
+    // the producer; a later one still appends the producer as a cut and the
+    // XML consumer is no longer attached to it. "placebo." is not a filter.
+    if (m_attachPlacebo) {
+        args << QStringLiteral("-attach");
+        args << QStringLiteral("placebo.");
+    }
     if (!m_xml.isNull()) {
         if (m_useMultiConsumer) {
             args << "xml:" + QUrl::toPercentEncoding(xmlPath()) + "?multi:1";
@@ -149,7 +161,9 @@ void MeltJob::start()
         args << QStringLiteral("out=%1").arg(m_out);
     }
     LOG_DEBUG() << meltPath.absoluteFilePath() + " " + args.join(' ');
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    QProcessEnvironment env = processEnvironment();
+    if (env.isEmpty())
+        env = QProcessEnvironment::systemEnvironment();
 #ifndef Q_OS_MAC
     // These environment variables fix rich text rendering for high DPI
     // fractional or otherwise.
@@ -160,10 +174,10 @@ void MeltJob::start()
     // Prevent melt from appearing in the Dock by using the offscreen Qt
     // platform instead of Cocoa, which would register it as a foreground app.
     // GPU processing requires OpenGL, so skip this when it is enabled.
-    if (!Settings.playerGPU())
+    if (!Settings.isMovit())
         env.insert("QT_QPA_PLATFORM", "offscreen");
 #endif
-    if (!Settings.encodeHardwareDecoder()) {
+    if (!m_useHardwareDecoder) {
         env.remove("MLT_AVFORMAT_HWACCEL");
     }
     env.remove("MLT_AVFORMAT_HWACCEL_PPS");
@@ -194,6 +208,11 @@ void MeltJob::setIsStreaming(bool streaming)
 void MeltJob::setUseMultiConsumer(bool multi)
 {
     m_useMultiConsumer = multi;
+}
+
+void MeltJob::setAttachPlacebo(bool attach)
+{
+    m_attachPlacebo = attach;
 }
 
 void MeltJob::setInAndOut(int in, int out)

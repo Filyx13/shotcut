@@ -27,6 +27,7 @@
 #include "dialogs/editmarkerdialog.h"
 #include "dialogs/longuitask.h"
 #include "dialogs/resourcedialog.h"
+#include "dialogs/simpleshapedialog.h"
 #include "jobs/meltjob.h"
 #include "mainwindow.h"
 #include "models/audiolevelstask.h"
@@ -64,10 +65,24 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QVersionNumber>
 #include <QWidgetAction>
 #include <qlistwidget.h>
 
+#include <algorithm>
 #include <cmath>
+
+namespace {
+bool qtcropSupportsInside()
+{
+    QScopedPointer<Mlt::Properties> metadata(
+        MLT.repository()->metadata(mlt_service_filter_type, "qtcrop"));
+    if (!metadata || !metadata->is_valid() || !metadata->get("version"))
+        return false;
+    const auto version = QVersionNumber::fromString(QString::fromLatin1(metadata->get("version")));
+    return version >= QVersionNumber(4);
+}
+} // namespace
 
 static const char *kFileUrlProtocol = "file://";
 static const char *kFilesUrlDelimiter = ",file://";
@@ -305,6 +320,7 @@ TimelineDock::TimelineDock(QWidget *parent)
     markerMenu->addAction(Actions["timelineMarkSelectedClipAction"]);
     markerMenu->addAction(Actions["timelineCycleMarkerColorAction"]);
     m_mainMenu->addMenu(markerMenu);
+    m_mainMenu->addMenu(Actions["timelineNewGenerator"]->menu());
     Actions.loadFromMenu(m_mainMenu);
 
     m_clipMenu = new QMenu(tr("Timeline Clip"), this);
@@ -464,6 +480,7 @@ TimelineDock::TimelineDock(QWidget *parent)
     });
 
     connect(&m_model, &MultitrackModel::aboutToClose, this, [&]() {
+        m_subtitlesModel.load(nullptr);
         setSelection();
         disconnect(&m_model,
                    &MultitrackModel::modified,
@@ -1553,11 +1570,19 @@ void TimelineDock::setupActions()
     {
         QScopedPointer<Mlt::Properties> mltProducers(MLT.repository()->producers());
         QScopedPointer<Mlt::Properties> mltFilters(MLT.repository()->filters());
-        auto menu = new QMenu;
+        auto menu = new QMenu(tr("Generate"), this);
         if (mltProducers->get_data("color")) {
             menu->addAction(tr("Color"), this, SLOT(addGenerator()))->setObjectName("color");
             if (mltProducers->get_data("qtext") && mltFilters->get_data("dynamictext")) {
                 menu->addAction(tr("Text"), this, SLOT(addGenerator()))->setObjectName("text");
+            }
+            // Inside is qtcrop version 4. Vulkan matte uses invert and is not version-gated.
+            const bool cpuShapes = !Settings.isVulkan() && mltFilters->get_data("qtcrop")
+                                   && qtcropSupportsInside();
+            const bool gpuShapes = Settings.isVulkan() && mltFilters->get_data("placebo.matte");
+            if (cpuShapes || gpuShapes) {
+                menu->addAction(tr("Simple Shape"), this, SLOT(addGenerator()))
+                    ->setObjectName("simpleshape");
             }
         }
         if (mltProducers->get_data("glaxnimate")) {
@@ -2297,7 +2322,9 @@ void TimelineDock::trimClipAtPlayhead(TrimLocation location, bool ripple)
                                                                trackIndex,
                                                                clipIndex,
                                                                m_position - info->start,
-                                                               ripple));
+                                                               ripple,
+                                                               Settings.timelineRippleAllTracks(),
+                                                               Settings.timelineRippleMarkers()));
         if (ripple)
             setPosition(info->start);
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
@@ -2315,7 +2342,9 @@ void TimelineDock::trimClipAtPlayhead(TrimLocation location, bool ripple)
                                                                 trackIndex,
                                                                 clipIndex,
                                                                 delta,
-                                                                ripple));
+                                                                ripple,
+                                                                Settings.timelineRippleAllTracks(),
+                                                                Settings.timelineRippleMarkers()));
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
             && m_updateCommand->clipIndex() == clipIndex)
             m_updateCommand->setPosition(trackIndex, clipIndex, -1);
@@ -2630,8 +2659,8 @@ void TimelineDock::onProducerChanged(Mlt::Producer *after)
     }
     QString xmlAfter = MLT.XML(after);
     m_updateCommand->setXmlAfter(xmlAfter);
-    if (resetRippleAll)
-        m_updateCommand->setRippleAllTracks(false);
+    m_updateCommand->setRipple(Settings.timelineRipple(),
+                               !resetRippleAll && Settings.timelineRippleAllTracks());
     setSelection(); // clearing selection prevents a crash
     MAIN.undoStack()->push(m_updateCommand.release());
 }
@@ -2906,6 +2935,16 @@ void TimelineDock::append(int trackIndex)
 
 void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
 {
+    removeWithRipplePolicy(trackIndex,
+                           clipIndex,
+                           ignoreTransition,
+                           Settings.timelineRippleAllTracks(),
+                           Settings.timelineRippleMarkers());
+}
+
+void TimelineDock::removeWithRipplePolicy(
+    int trackIndex, int clipIndex, bool ignoreTransition, bool rippleAllTracks, bool rippleMarkers)
+{
     if (!m_model.trackList().count())
         return;
     if (isTrackLocked(trackIndex)) {
@@ -2918,8 +2957,12 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
     if (!ignoreTransition && isTransition(trackIndex, clipIndex)) {
         MAIN.undoStack()->beginMacro(tr("Ripple delete transition"));
         auto info = m_model.getClipInfo(trackIndex, clipIndex);
-        MAIN.undoStack()->push(
-            new Timeline::RemoveCommand(m_model, m_markersModel, trackIndex, clipIndex));
+        MAIN.undoStack()->push(new Timeline::RemoveCommand(m_model,
+                                                           m_markersModel,
+                                                           trackIndex,
+                                                           clipIndex,
+                                                           rippleAllTracks,
+                                                           rippleMarkers));
         if (clipIndex > 0 && info->producer && info->producer->is_valid()) {
             // verify the clip after belongs to transition
             Mlt::Tractor transition(*info->producer);
@@ -2931,7 +2974,9 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
                                                                        trackIndex,
                                                                        clipIndex,
                                                                        -info->frame_count,
-                                                                       true));
+                                                                       true,
+                                                                       rippleAllTracks,
+                                                                       rippleMarkers));
             // verify the clip before belongs to transition
             transitionClip.reset(transition.track(0));
             neighborClip = producerForClip(trackIndex, clipIndex - 1);
@@ -2941,14 +2986,20 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
                                                                         trackIndex,
                                                                         clipIndex - 1,
                                                                         -info->frame_count,
-                                                                        true));
+                                                                        true,
+                                                                        rippleAllTracks,
+                                                                        rippleMarkers));
         }
         MAIN.undoStack()->endMacro();
     } else {
         Mlt::Producer clip = producerForClip(trackIndex, clipIndex);
         if (clip.is_valid()) {
-            MAIN.undoStack()->push(
-                new Timeline::RemoveCommand(m_model, m_markersModel, trackIndex, clipIndex));
+            MAIN.undoStack()->push(new Timeline::RemoveCommand(m_model,
+                                                               m_markersModel,
+                                                               trackIndex,
+                                                               clipIndex,
+                                                               rippleAllTracks,
+                                                               rippleMarkers));
         }
     }
 }
@@ -2961,6 +3012,16 @@ void TimelineDock::remove(int trackIndex, int clipIndex, bool ignoreTransition)
 */
 
 void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
+{
+    liftWithRipplePolicy(trackIndex,
+                         clipIndex,
+                         ignoreTransition,
+                         Settings.timelineRippleAllTracks(),
+                         Settings.timelineRippleMarkers());
+}
+
+void TimelineDock::liftWithRipplePolicy(
+    int trackIndex, int clipIndex, bool ignoreTransition, bool rippleAllTracks, bool rippleMarkers)
 {
     if (!m_model.trackList().count())
         return;
@@ -2995,7 +3056,9 @@ void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
                                                     trackIndex,
                                                     clipIndex + (clipBefore.is_blank() ? 0 : 1),
                                                     -duration,
-                                                    false));
+                                                    false,
+                                                    rippleAllTracks,
+                                                    rippleMarkers));
             // verify the clip before belongs to transition
             transitionClip.reset(transition.track(0));
             if (duration < info->frame_count)
@@ -3006,7 +3069,9 @@ void TimelineDock::lift(int trackIndex, int clipIndex, bool ignoreTransition)
                                                                         trackIndex,
                                                                         clipIndex - 1,
                                                                         -duration,
-                                                                        false));
+                                                                        false,
+                                                                        rippleAllTracks,
+                                                                        rippleMarkers));
         } else {
             MAIN.undoStack()->push(new Timeline::LiftCommand(m_model, trackIndex, clipIndex));
         }
@@ -3288,23 +3353,16 @@ void TimelineDock::emitSelectedFromSelection()
         auto info = m_model.getClipInfo(trackIndex, clipIndex);
         if (!info)
             continue;
+        const auto filterRange = m_model.getClipFilterRange(trackIndex, clipIndex, *info);
+        info->producer->set(kFilterInProperty, filterRange.first);
+        info->producer->set(kFilterOutProperty, filterRange.second);
         auto info2 = m_model.getClipInfo(trackIndex, clipIndex - 1);
         if (info2 && info2->producer && info2->producer->is_valid()
             && info2->producer->get(kShotcutTransitionProperty)) {
             // Factor in a transition left of the clip.
-            info->producer->set(kFilterInProperty, info->frame_in - info2->frame_count);
             info->producer->set(kPlaylistStartProperty, info2->start);
         } else {
-            info->producer->set(kFilterInProperty, info->frame_in);
             info->producer->set(kPlaylistStartProperty, info->start);
-        }
-        info2 = m_model.getClipInfo(trackIndex, clipIndex + 1);
-        if (info2 && info2->producer && info2->producer->is_valid()
-            && info2->producer->get(kShotcutTransitionProperty)) {
-            // Factor in a transition right of the clip.
-            info->producer->set(kFilterOutProperty, info->frame_out + info2->frame_count);
-        } else {
-            info->producer->set(kFilterOutProperty, info->frame_out);
         }
         info->producer
             ->set(kMultitrackItemProperty,
@@ -4123,7 +4181,12 @@ void TimelineDock::onClipMoved(int fromTrack, int toTrack, int clipIndex, int po
         // A move that nets no change has nothing to do or undo.
         if (toTrack == fromTrack && position == 0)
             return;
-        auto command = new Timeline::MoveClipCommand(*this, toTrack - fromTrack, position, ripple);
+        auto command = new Timeline::MoveClipCommand(*this,
+                                                     toTrack - fromTrack,
+                                                     position,
+                                                     ripple,
+                                                     Settings.timelineRippleAllTracks(),
+                                                     Settings.timelineRippleMarkers());
         for (const auto &clip : selection()) {
             command->addClip(clip.y(), clip.x());
         }
@@ -4226,8 +4289,15 @@ bool TimelineDock::trimClipIn(
         }
 
         m_trimDelta += delta;
-        m_trimCommand.reset(new Timeline::TrimClipInCommand(
-            m_model, m_markersModel, trackIndex, oldClipIndex, m_trimDelta, ripple, false));
+        m_trimCommand.reset(new Timeline::TrimClipInCommand(m_model,
+                                                            m_markersModel,
+                                                            trackIndex,
+                                                            oldClipIndex,
+                                                            m_trimDelta,
+                                                            ripple,
+                                                            Settings.timelineRippleAllTracks(),
+                                                            Settings.timelineRippleMarkers(),
+                                                            false));
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
             && m_updateCommand->clipIndex() == clipIndex)
             m_updateCommand->setPosition(trackIndex, clipIndex, m_updateCommand->position() + delta);
@@ -4319,8 +4389,15 @@ bool TimelineDock::trimClipOut(int trackIndex, int clipIndex, int delta, bool ri
         }
 
         m_trimDelta += delta;
-        m_trimCommand.reset(new Timeline::TrimClipOutCommand(
-            m_model, m_markersModel, trackIndex, clipIndex, m_trimDelta, ripple, false));
+        m_trimCommand.reset(new Timeline::TrimClipOutCommand(m_model,
+                                                             m_markersModel,
+                                                             trackIndex,
+                                                             clipIndex,
+                                                             m_trimDelta,
+                                                             ripple,
+                                                             Settings.timelineRippleAllTracks(),
+                                                             Settings.timelineRippleMarkers(),
+                                                             false));
         if (m_updateCommand && m_updateCommand->trackIndex() == trackIndex
             && m_updateCommand->clipIndex() == clipIndex)
             m_updateCommand->setPosition(trackIndex, clipIndex, -1);
@@ -4452,12 +4529,15 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
                                                               : 0);
                             bool lastClip = mltTrackIndex == tractor.count() - 1
                                             && mltClipIndex == playlist.count() - 1;
-                            MAIN.undoStack()->push(new Timeline::InsertCommand(m_model,
-                                                                               m_markersModel,
-                                                                               trackIndex,
-                                                                               insertPosition,
-                                                                               MLT.XML(&clip),
-                                                                               lastClip));
+                            MAIN.undoStack()->push(
+                                new Timeline::InsertCommand(m_model,
+                                                            m_markersModel,
+                                                            trackIndex,
+                                                            insertPosition,
+                                                            MLT.XML(&clip),
+                                                            lastClip,
+                                                            Settings.timelineRippleAllTracks(),
+                                                            Settings.timelineRippleMarkers()));
 
                             if (pendingTransition.duration > 0) {
                                 const int rightClipIndex = clipIndexAtPosition(trackIndex,
@@ -4537,7 +4617,9 @@ void TimelineDock::insert(int trackIndex, int position, const QString &xml, bool
                                                                trackIndex,
                                                                position,
                                                                xmlToUse,
-                                                               seek));
+                                                               seek,
+                                                               Settings.timelineRippleAllTracks(),
+                                                               Settings.timelineRippleMarkers()));
         }
         if (m_position < 0) {
             // This happens when pasting in a new session
@@ -5167,6 +5249,82 @@ void TimelineDock::addGenerator()
         addGenerator(new BlipProducerWidget(this));
     else if (sender()->objectName() == "adjustment")
         addAdjustmentClip();
+    else if (sender()->objectName() == "simpleshape")
+        addSimpleShape();
+}
+
+void TimelineDock::addSimpleShape()
+{
+    SimpleShapeDialog dialog(this);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+
+    auto &profile = MLT.profile();
+    Mlt::Producer producer(profile, "color:");
+    if (!producer.is_valid())
+        return;
+    producer.set("resource", "#00000000");
+    producer.set("mlt_image_format", "rgba");
+    const QString caption = dialog.caption();
+    producer.set(kShotcutCaptionProperty, caption.toUtf8().constData());
+    const QColor color = dialog.color();
+    const QString colorString = QString::asprintf("#%02X%02X%02X%02X",
+                                                  color.alpha(),
+                                                  color.red(),
+                                                  color.green(),
+                                                  color.blue());
+    producer.set(kShotcutDetailProperty, colorString.toLatin1().constData());
+    MLT.setDurationFromDefault(&producer);
+
+    const bool vulkan = Settings.isVulkan();
+    if (!vulkan && !qtcropSupportsInside()) {
+        LOG_ERROR() << "Simple Shape requires qtcrop version 4";
+        return;
+    }
+    const char *service = vulkan ? "placebo.matte" : "qtcrop";
+    Mlt::Filter filter(profile, service);
+    if (!filter.is_valid()) {
+        LOG_ERROR() << "Simple Shape filter is unavailable" << service;
+        return;
+    }
+    const bool circle = dialog.shape() != SimpleShapeDialog::Rectangle;
+    const bool ellipse = dialog.shape() == SimpleShapeDialog::Ellipse;
+    const QString filterName = circle ? (vulkan ? QStringLiteral("vulkanCropCircle")
+                                                : QStringLiteral("cropCircle"))
+                                      : (vulkan ? QStringLiteral("vulkanCropRectangle")
+                                                : QStringLiteral("cropRectangle"));
+    filter.set(kShotcutFilterProperty, filterName.toUtf8().constData());
+    if (vulkan) {
+        const char *shape = "rectangle";
+        if (ellipse)
+            shape = "ellipse";
+        else if (circle)
+            shape = "circle";
+        filter.set("shape", shape);
+        filter.set("operation", "fill");
+        filter.set("invert", 1);
+    } else {
+        filter.set("circle", circle ? 1 : 0);
+        filter.set("inside", 1);
+    }
+    if (circle && !ellipse) {
+        filter.set("rect", "50%/50%:0%x0%");
+        const double span = std::hypot(profile.width(), profile.height());
+        double radius = 0.5;
+        if (span > 0.0)
+            radius = std::min(1.0, 0.5 * profile.width() / span);
+        filter.set("radius", radius);
+    } else {
+        filter.set("rect", "25%/25%:50%x50%");
+        filter.set("radius", (!vulkan && ellipse) ? -1.0 : 0.0);
+    }
+    filter.set("color", colorString.toLatin1().constData());
+    filter.set_in_and_out(producer.get_in(), producer.get_out());
+    producer.attach(filter);
+
+    const int trackIndex = addTrackIfNeeded(VideoTrackType);
+    overwrite(trackIndex, -1, MLT.XML(&producer), false);
+    MAIN.onFiltersDockTriggered();
 }
 
 void TimelineDock::addAdjustmentClip()

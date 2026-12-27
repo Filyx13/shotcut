@@ -49,33 +49,6 @@ static QString addOnServiceFromObjectName(const QString &objectName)
     return objectName.mid(kPrefix.size());
 }
 
-static QString addOnKeywords(const AddOnFilterDescriptor &descriptor)
-{
-    QStringList keywords;
-    keywords << descriptor.service << QStringLiteral("#addon");
-
-    const bool supportsRgba = descriptor.imageFormats.contains(QStringLiteral("rgba"))
-                              || descriptor.imageFormats.contains(QStringLiteral("rgba64"));
-    const bool supportsYuv = descriptor.imageFormats.contains(QStringLiteral("yuv422"))
-                             || descriptor.imageFormats.contains(QStringLiteral("yuv420p"))
-                             || descriptor.imageFormats.contains(QStringLiteral("yuv422p16"))
-                             || descriptor.imageFormats.contains(QStringLiteral("yuv420p10"))
-                             || descriptor.imageFormats.contains(QStringLiteral("yuv444p10"));
-    const bool supportsTenBit = descriptor.imageFormats.contains(QStringLiteral("rgba64"))
-                                || descriptor.imageFormats.contains(QStringLiteral("yuv422p16"))
-                                || descriptor.imageFormats.contains(QStringLiteral("yuv420p10"))
-                                || descriptor.imageFormats.contains(QStringLiteral("yuv444p10"));
-
-    if (supportsRgba)
-        keywords << QStringLiteral("#rgba");
-    if (supportsYuv)
-        keywords << QStringLiteral("#yuv");
-    if (supportsTenBit)
-        keywords << QStringLiteral("#10bit");
-
-    return keywords.join(QLatin1Char(' '));
-}
-
 FilterController::FilterController(QObject *parent)
     : QObject(parent)
     , m_metadataModel(this)
@@ -108,6 +81,26 @@ FilterController::FilterController(QObject *parent)
             SIGNAL(duplicateAddFailed(int)),
             this,
             SLOT(handleAttachDuplicateFailed(int)));
+
+    connect(&m_attachedModel,
+            &QAbstractItemModel::rowsMoved,
+            this,
+            [this](const QModelIndex &, int first, int last, const QModelIndex &, int destination) {
+                const int count = last - first + 1;
+                if (m_currentFilterIndex >= first && m_currentFilterIndex <= last)
+                    m_currentFilterIndex += destination > last ? destination - last - 1
+                                                               : destination - first;
+                else if (destination > last && m_currentFilterIndex > last
+                         && m_currentFilterIndex < destination)
+                    m_currentFilterIndex -= count;
+                else if (destination < first && m_currentFilterIndex >= destination
+                         && m_currentFilterIndex < first)
+                    m_currentFilterIndex += count;
+                if (m_currentFilter)
+                    emit currentFilterChanged(m_currentFilter.data(),
+                                              m_attachedModel.getMetadata(m_currentFilterIndex),
+                                              m_currentFilterIndex);
+            });
 }
 
 FilterController::~FilterController()
@@ -142,6 +135,7 @@ void FilterController::loadFilterMetadata()
     QScopedPointer<Mlt::Properties> mltFilters(MLT.repository()->filters());
     QScopedPointer<Mlt::Properties> mltLinks(MLT.repository()->links());
     QScopedPointer<Mlt::Properties> mltProducers(MLT.repository()->producers());
+    QScopedPointer<Mlt::Properties> mltTransitions(MLT.repository()->transitions());
     QList<QDir> dirs;
     auto dir = QmlUtilities::qmlDir();
     if (dir.cd("filters"))
@@ -177,6 +171,17 @@ void FilterController::loadFilterMetadata()
                         // Check if MLT glaxnimate producer is available if needed
                         ("maskGlaxnimate" != meta->objectName()
                          || mltProducers->get_data("glaxnimate"))
+                        && ("vulkanMaskGlaxnimate" != meta->objectName()
+                            || (mltProducers->get_data("glaxnimate")
+                                && mltFilters->get_data("placebo.source_matte")))
+                        && ("vulkanMaskFromFile" != meta->objectName()
+                            || mltFilters->get_data("placebo.source_matte"))
+                        && ("vulkanMaskSimpleShape" != meta->objectName()
+                            || mltFilters->get_data("placebo.matte"))
+                        && ("maskGradient" != meta->objectName()
+                            || mltFilters->get_data("placebo.matte"))
+                        && ("vulkanMaskApply" != meta->objectName()
+                            || mltTransitions->get_data("placebo.blend"))
                         && (version.isEmpty() || meta->isMltVersion(version))) {
                         LOG_DEBUG() << "added filter" << meta->name();
                         meta->loadSettings();
@@ -243,9 +248,12 @@ void FilterController::loadAddOnFilterMetadata(Mlt::Properties *mltFilters)
         meta->setObjectName(QStringLiteral("addOn.%1").arg(service));
         meta->set_mlt_service(service);
         meta->setName(descriptor.title);
-        meta->setProperty("keywords", addOnKeywords(descriptor));
+        meta->setProperty("keywords", AddOnQmlGenerator::keywordsForDescriptor(descriptor));
         meta->loadSettings();
         meta->setIsAudio(descriptor.isAudio);
+        if (AddOnQmlGenerator::isVulkanDescriptor(descriptor)) {
+            meta->setIsVulkan(true);
+        }
 
         QStringList keyframeableProperties;
         QStringList simpleProperties;
@@ -276,10 +284,8 @@ void FilterController::loadAddOnFilterMetadata(Mlt::Properties *mltFilters)
                                        || paramType == QStringLiteral("float");
             const bool isColorType = paramType == QStringLiteral("color");
             const QString widget = parameter.widget.trimmed().toLower();
-            const bool isPointOrSizeWidget = widget == QStringLiteral("point")
-                                             || widget == QStringLiteral("size");
             const bool isRectangleType = paramType == QStringLiteral("rect")
-                                         && !isPointOrSizeWidget;
+                                         && widget != QStringLiteral("size");
 
             keyParam->setProperty("isCurve", isNumericType);
             keyParam->setProperty("isColor", isColorType);
@@ -400,7 +406,13 @@ bool FilterController::ensureAddOnFilterQml(QmlMetadata *meta)
 
     meta->setPath(tempDir);
     meta->setQmlFileName(cachedFileName);
-    meta->setVuiFileName(QFileInfo::exists(tempDir.filePath(vuiFileName)) ? vuiFileName : QString());
+    const QString vuiFilePath = tempDir.filePath(vuiFileName);
+    if (QFileInfo::exists(vuiFilePath)) {
+        LOG_INFO() << "Generated add-on VUI QML file:" << vuiFilePath;
+        meta->setVuiFileName(vuiFileName);
+    } else {
+        meta->setVuiFileName(QString());
+    }
     return true;
 }
 
@@ -484,6 +496,27 @@ void FilterController::onUndoOrRedo(Mlt::Service &service)
                                   Qt::QueuedConnection,
                                   Q_ARG(int, m_currentFilterIndex));
     }
+}
+
+void FilterController::onFilterEdited(Mlt::Service &service, const QStringList &properties)
+{
+    MLT.refreshConsumer();
+    if (m_currentFilter && m_mltService.is_valid()
+        && service.get_service() == m_mltService.get_service()) {
+        pauseUndoTracking();
+        if (properties.contains(kShotcutAnimInProperty))
+            emit m_currentFilter->animateInChanged();
+        if (properties.contains(kShotcutAnimOutProperty))
+            emit m_currentFilter->animateOutChanged();
+        if (properties.contains(kShotcutAnimInTypeProperty))
+            emit m_currentFilter->animateInTypeChanged();
+        if (properties.contains(kShotcutAnimOutTypeProperty))
+            emit m_currentFilter->animateOutTypeChanged();
+        for (const auto &property : properties)
+            emit m_currentFilter->changed(property);
+        resumeUndoTracking();
+    }
+    emit filterChanged(&service);
 }
 
 void FilterController::timerEvent(QTimerEvent *event)
@@ -725,17 +758,26 @@ void FilterController::setTrackTransitionService(const QString &service)
         m_metadataModel.setHidden("qtBlendMode", false);
         m_metadataModel.setHidden("blendMode", true);
         m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
     } else if (service == QStringLiteral("frei0r.cairoblend")) {
         m_metadataModel.setHidden("qtBlendMode", true);
         m_metadataModel.setHidden("blendMode", false);
         m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
     } else if (service == QStringLiteral("movit.overlay")) {
         m_metadataModel.setHidden("qtBlendMode", true);
         m_metadataModel.setHidden("blendMode", true);
         m_metadataModel.setHidden("movitBlendMode", false);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
+    } else if (service == QStringLiteral("placebo.blend")) {
+        m_metadataModel.setHidden("qtBlendMode", true);
+        m_metadataModel.setHidden("blendMode", true);
+        m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", false);
     } else {
         m_metadataModel.setHidden("qtBlendMode", true);
         m_metadataModel.setHidden("blendMode", true);
         m_metadataModel.setHidden("movitBlendMode", true);
+        m_metadataModel.setHidden("vulkanBlendMode", true);
     }
 }

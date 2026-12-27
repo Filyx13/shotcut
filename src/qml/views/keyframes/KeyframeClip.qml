@@ -18,6 +18,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
 import Shotcut.Controls as Shotcut
+import org.shotcut.qml
 
 Rectangle {
     id: clipRoot
@@ -33,6 +34,8 @@ Rectangle {
     property bool isAdjustment: producer.isAdjustment
     property int animateIn: 0
     property int animateOut: 0
+    property int animateInType: KeyframesModel.LinearInterpolation
+    property int animateOutType: KeyframesModel.LinearInterpolation
     property int trackIndex: 0
     property int index: 0
     property int originalTrackIndex: trackIndex
@@ -43,6 +46,7 @@ Rectangle {
     property double speed: 1
     property bool inThumbnailVisible: true
     property bool outThumbnailVisible: true
+    property int defaultCursorShape: Qt.ArrowCursor
     readonly property bool hasAudio: parseInt(producer.audioIndex) > -1 || producer.audioIndex === 'all'
 
     signal trimmingIn(var clip, real delta, var mouse)
@@ -50,6 +54,8 @@ Rectangle {
     signal trimmingOut(var clip, real delta, var mouse)
     signal trimmedOut(var clip)
     signal rightClicked
+    signal animateInRightClicked
+    signal animateOutRightClicked
 
     function getColor() {
         return isAudio ? 'darkseagreen' : isAdjustment ? root.adjustmentClipColor : root.shotcutBlue;
@@ -222,7 +228,7 @@ Rectangle {
         anchors.fill: parent
         acceptedButtons: Qt.RightButton
         propagateComposedEvents: true
-        cursorShape: (trimInMouseArea.drag.active || trimOutMouseArea.drag.active) ? Qt.SizeHorCursor : (animateInMouseArea.drag.active || animateOutMouseArea.drag.active) ? Qt.PointingHandCursor : Qt.ArrowCursor
+        cursorShape: (trimInMouseArea.drag.active || trimOutMouseArea.drag.active) ? Qt.SizeHorCursor : (animateInMouseArea.drag.active || animateOutMouseArea.drag.active) ? Qt.PointingHandCursor : clipRoot.defaultCursorShape
         onClicked: clipRoot.rightClicked()
     }
 
@@ -232,10 +238,19 @@ Rectangle {
         visible: !isBlank
         width: parent.animateIn * timeScale
         height: parent.height - parent.border.width * 2
+        interpolation: clipRoot.animateInType
+        reverse: false
+        fillColor: Qt.rgba(0, 0, 0, 0.5)
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.margins: parent.border.width
-        opacity: 0.5
+
+        MouseArea {
+            anchors.fill: parent
+            visible: !clipRoot.isBlank && clipRoot.animateIn > 0
+            acceptedButtons: Qt.RightButton
+            onClicked: clipRoot.animateInRightClicked()
+        }
     }
 
     Shotcut.MessageDialog {
@@ -269,6 +284,17 @@ Rectangle {
         Drag.active: animateInMouseArea.drag.active
 
         MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.RightButton
+            onClicked: {
+                if (clipRoot.animateIn > 0)
+                    clipRoot.animateInRightClicked();
+                else
+                    clipRoot.rightClicked();
+            }
+        }
+
+        MouseArea {
             id: animateInMouseArea
 
             property int startX
@@ -276,6 +302,7 @@ Rectangle {
             property bool dragBlocked: false
 
             anchors.fill: parent
+            acceptedButtons: Qt.LeftButton
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             drag.target: parent
@@ -316,6 +343,13 @@ Rectangle {
             }
             onDoubleClicked: filter.animateIn = (filter.animateIn > 0) ? 0 : Math.round(profile.fps)
             onExited: animateInControl.scale = 1
+
+            ToolTip {
+                text: clipRoot.animateIn > 0 ? qsTr('Animate In: %1').arg(parameters.interpolationName(clipRoot.animateInType)) : qsTr('Drag to set first simple keyframe')
+                visible: parent.containsMouse && !parent.pressed
+                delay: 500
+                timeout: 5000
+            }
         }
 
         SequentialAnimation on scale {
@@ -344,14 +378,18 @@ Rectangle {
         visible: !isBlank
         width: parent.animateOut * timeScale
         height: parent.height - parent.border.width * 2
+        interpolation: clipRoot.animateOutType
+        reverse: true
+        fillColor: Qt.rgba(0, 0, 0, 0.5)
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.margins: parent.border.width
-        opacity: 0.5
 
-        transform: Scale {
-            xScale: -1
-            origin.x: animateOutTriangle.width / 2
+        MouseArea {
+            anchors.fill: parent
+            visible: !clipRoot.isBlank && clipRoot.animateOut > 0
+            acceptedButtons: Qt.RightButton
+            onClicked: clipRoot.animateOutRightClicked()
         }
     }
 
@@ -374,6 +412,17 @@ Rectangle {
         Drag.active: animateOutMouseArea.drag.active
 
         MouseArea {
+            anchors.fill: parent
+            acceptedButtons: Qt.RightButton
+            onClicked: {
+                if (clipRoot.animateOut > 0)
+                    clipRoot.animateOutRightClicked();
+                else
+                    clipRoot.rightClicked();
+            }
+        }
+
+        MouseArea {
             id: animateOutMouseArea
 
             property int startX
@@ -381,6 +430,7 @@ Rectangle {
             property bool dragBlocked: false
 
             anchors.fill: parent
+            acceptedButtons: Qt.LeftButton
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             drag.target: parent
@@ -421,6 +471,13 @@ Rectangle {
             }
             onDoubleClicked: filter.animateOut = (filter.animateOut > 0) ? 0 : Math.round(profile.fps)
             onExited: animateOutControl.scale = 1
+
+            ToolTip {
+                text: clipRoot.animateOut > 0 ? qsTr('Animate Out: %1').arg(parameters.interpolationName(clipRoot.animateOutType)) : qsTr('Drag to set second simple keyframe')
+                visible: parent.containsMouse && !parent.pressed
+                delay: 500
+                timeout: 5000
+            }
         }
 
         SequentialAnimation on scale {

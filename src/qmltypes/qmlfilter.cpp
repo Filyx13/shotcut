@@ -27,6 +27,7 @@
 #include "proxymanager.h"
 #include "settings.h"
 #include "shotcut_mlt_properties.h"
+#include "simplekeyframeeasing.h"
 #include "util.h"
 
 #include <MltProducer.h>
@@ -36,6 +37,7 @@
 #include <QGuiApplication>
 #include <QIODevice>
 #include <QTemporaryFile>
+#include <QTimer>
 #include <QtXml>
 
 /*!
@@ -393,10 +395,12 @@ void QmlFilter::set(QString name, const QColor &value, int position, mlt_keyfram
         Mlt::Animation animation(m_service.get_animation(qUtf8Printable(name)));
         if (!animation.is_valid() || !animation.is_key(position)
             || value != getColor(name, position)) {
+            mlt_keyframe_type type = getKeyframeType(animation, position, keyframeType);
             m_service.anim_set(qUtf8Printable(name),
                                Util::mltColorFromQColor(value),
                                position,
-                               duration());
+                               duration(),
+                               type);
             emit changed(name);
             updateUndoCommand(name);
         }
@@ -872,6 +876,9 @@ void QmlFilter::setAnimateIn(int value)
 {
     value = qBound(0, value, duration());
     if (value != m_service.time_to_frames(m_service.get(kShotcutAnimInProperty))) {
+        if (value > 0)
+            ensureSimpleKeyframeTypesPersisted();
+        const int prevType = animateInType();
         m_service.set(kShotcutAnimInProperty, m_service.frames_to_time(value, mlt_time_clock));
         if (value == 0 && m_service.time_to_frames(m_service.get(kShotcutAnimOutProperty)) == 0) {
             // Clear simple keyframes
@@ -892,8 +899,11 @@ void QmlFilter::setAnimateIn(int value)
                 }
             }
         }
+        const bool typeReset = (value == 0) && resetSimpleKeyframeType(false, prevType);
         updateUndoCommand(kShotcutAnimInProperty);
         emit animateInChanged();
+        if (typeReset)
+            emit animateInTypeChanged();
     }
 }
 
@@ -912,6 +922,9 @@ void QmlFilter::setAnimateOut(int value)
 {
     value = qBound(0, value, duration());
     if (value != m_service.time_to_frames(m_service.get(kShotcutAnimOutProperty))) {
+        if (value > 0)
+            ensureSimpleKeyframeTypesPersisted();
+        const int prevType = animateOutType();
         m_service.set(kShotcutAnimOutProperty, m_service.frames_to_time(value, mlt_time_clock));
         if (value == 0 && m_service.time_to_frames(m_service.get(kShotcutAnimInProperty)) == 0) {
             // Clear simple keyframes
@@ -927,27 +940,193 @@ void QmlFilter::setAnimateOut(int value)
                 }
             }
         }
+        const bool typeReset = (value == 0) && resetSimpleKeyframeType(true, prevType);
         updateUndoCommand(kShotcutAnimOutProperty);
         emit animateOutChanged();
+        if (typeReset)
+            emit animateOutTypeChanged();
     }
+}
+
+static QStringList simpleAnimatedPropertyNames(const QmlMetadata *metadata, Mlt::Properties &service)
+{
+    QStringList names;
+    auto appendUnique = [&names](const QString &name) {
+        if (!name.isEmpty() && !names.contains(name))
+            names.append(name);
+    };
+    if (metadata && metadata->keyframes()) {
+        for (const QString &name : metadata->keyframes()->simpleProperties())
+            appendUnique(name);
+        for (int i = 0; i < metadata->keyframes()->parameterCount(); ++i) {
+            auto *param = metadata->keyframes()->parameter(i);
+            if (!param)
+                continue;
+            appendUnique(param->property());
+            for (const QString &ganged : param->gangedProperties())
+                appendUnique(ganged);
+            for (const QString &gangedRect : param->gangedRectProperties())
+                appendUnique(gangedRect);
+        }
+    }
+    // Include any additional animated renderer properties on the service (e.g., gradient 5..8,
+    // contrast gain_g/gain_b, or fade filters without simpleProperties metadata).
+    for (int i = 0; i < service.count(); ++i) {
+        const char *key = service.get_name(i);
+        if (!key || key[0] == '_' || !::strncmp(key, "mlt_", 4) || !::strncmp(key, "shotcut:", 8)
+            || !::strcmp(key, "argument") || !::strcmp(key, "html") || !::strcmp(key, "resource"))
+            continue;
+        if (service.get_animation(key)
+            || SimpleKeyframeEasing::looksLikeAnimationString(service.get(i)))
+            appendUnique(QString::fromUtf8(key));
+    }
+    return names;
+}
+
+/*!
+    \qmlproperty int Filter::animateInType
+    \brief The interpolation/easing type (\c mlt_keyframe_type) used for the "animate in"
+    simple keyframe ramp. Defaults to linear (\c 1). Writing this updates existing animated
+    properties and emits \l animateInTypeChanged.
+*/
+
+int QmlFilter::animateInType()
+{
+    return readSimpleKeyframeType(false);
+}
+
+void QmlFilter::setAnimateInType(int type)
+{
+    setSimpleKeyframeType(false, type);
+}
+
+/*!
+    \qmlproperty int Filter::animateOutType
+    \brief The interpolation/easing type (\c mlt_keyframe_type) used for the "animate out"
+    simple keyframe ramp. Defaults to linear (\c 1). Writing this updates existing animated
+    properties and emits \l animateOutTypeChanged.
+*/
+
+int QmlFilter::animateOutType()
+{
+    return readSimpleKeyframeType(true);
+}
+
+void QmlFilter::setAnimateOutType(int type)
+{
+    setSimpleKeyframeType(true, type);
+}
+
+int QmlFilter::readSimpleKeyframeType(bool isOut)
+{
+    if (!m_service.is_valid())
+        return mlt_keyframe_linear;
+    const char *propName = isOut ? kShotcutAnimOutTypeProperty : kShotcutAnimInTypeProperty;
+    const int animIn = animateIn();
+    const int animOut = animateOut();
+    const bool needFallback = !m_service.property_exists(propName)
+                              && ((isOut && animOut > 0) || (!isOut && animIn > 0));
+    const QStringList propNames = needFallback ? simpleAnimatedPropertyNames(m_metadata, m_service)
+                                               : QStringList();
+    return int(
+        SimpleKeyframeEasing::readType(m_service, propNames, isOut, duration(), animIn, animOut));
+}
+
+void QmlFilter::setSimpleKeyframeType(bool isOut, int type)
+{
+    if (!m_service.is_valid() || !SimpleKeyframeEasing::isValidType(type))
+        return;
+    const char *propName = isOut ? kShotcutAnimOutTypeProperty : kShotcutAnimInTypeProperty;
+    if (type == readSimpleKeyframeType(isOut) && m_service.property_exists(propName))
+        return;
+    startUndoParameterCommand(isOut ? tr("Animate Out Easing") : tr("Animate In Easing"));
+    m_service.set(propName, type);
+    updateUndoCommand(propName);
+    if ((isOut ? animateOut() : animateIn()) > 0) {
+        const QStringList modified
+            = SimpleKeyframeEasing::applyType(m_service,
+                                              simpleAnimatedPropertyNames(m_metadata, m_service),
+                                              isOut,
+                                              duration(),
+                                              animateOut(),
+                                              mlt_keyframe_type(type));
+        for (const QString &name : modified) {
+            updateUndoCommand(name);
+            emit changed(name);
+            emit propertyChanged(name);
+        }
+    }
+    endUndoCommand();
+    if (isOut)
+        emit animateOutTypeChanged();
+    else
+        emit animateInTypeChanged();
+}
+
+bool QmlFilter::resetSimpleKeyframeType(bool isOut, int prevType)
+{
+    if (prevType == int(mlt_keyframe_linear))
+        return false;
+    const char *propName = isOut ? kShotcutAnimOutTypeProperty : kShotcutAnimInTypeProperty;
+    m_service.set(propName, int(mlt_keyframe_linear));
+    updateUndoCommand(propName);
+    return true;
+}
+
+void QmlFilter::ensureSimpleKeyframeTypesPersisted()
+{
+    if (!m_service.is_valid())
+        return;
+    auto persist = [this](bool isOut, const char *propName) {
+        if ((isOut ? animateOut() : animateIn()) <= 0 || m_service.property_exists(propName))
+            return;
+        const int type = readSimpleKeyframeType(isOut);
+        if (type != int(mlt_keyframe_linear)) {
+            m_service.set(propName, type);
+            if (m_changeInProgress > 0)
+                updateUndoCommand(propName);
+        }
+    };
+    persist(false, kShotcutAnimInTypeProperty);
+    persist(true, kShotcutAnimOutTypeProperty);
 }
 
 void QmlFilter::clearAnimateInOut()
 {
-    bool inChanged = false;
-    bool outChanged = false;
-    if (0 != m_service.time_to_frames(m_service.get(kShotcutAnimInProperty))) {
+    const bool needIn = 0 != m_service.time_to_frames(m_service.get(kShotcutAnimInProperty));
+    const bool needOut = 0 != m_service.time_to_frames(m_service.get(kShotcutAnimOutProperty));
+    const bool needInType = animateInType() != int(mlt_keyframe_linear);
+    const bool needOutType = animateOutType() != int(mlt_keyframe_linear);
+    if (!needIn && !needOut && !needInType && !needOutType)
+        return;
+
+    startUndoParameterCommand(QString());
+    if (needIn) {
         m_service.set(kShotcutAnimInProperty, m_service.frames_to_time(0, mlt_time_clock));
-        inChanged = true;
+        updateUndoCommand(kShotcutAnimInProperty);
     }
-    if (0 != m_service.time_to_frames(m_service.get(kShotcutAnimOutProperty))) {
+    if (needOut) {
         m_service.set(kShotcutAnimOutProperty, m_service.frames_to_time(0, mlt_time_clock));
-        outChanged = true;
+        updateUndoCommand(kShotcutAnimOutProperty);
     }
-    if (inChanged)
+    if (needInType) {
+        m_service.set(kShotcutAnimInTypeProperty, int(mlt_keyframe_linear));
+        updateUndoCommand(kShotcutAnimInTypeProperty);
+    }
+    if (needOutType) {
+        m_service.set(kShotcutAnimOutTypeProperty, int(mlt_keyframe_linear));
+        updateUndoCommand(kShotcutAnimOutTypeProperty);
+    }
+    endUndoCommand();
+
+    if (needIn)
         emit animateInChanged();
-    if (outChanged)
+    if (needOut)
         emit animateOutChanged();
+    if (needInType)
+        emit animateInTypeChanged();
+    if (needOutType)
+        emit animateOutTypeChanged();
 }
 
 /*!
@@ -989,6 +1168,7 @@ int QmlFilter::keyframeCount(const QString &name)
 
 void QmlFilter::resetProperty(const QString &name)
 {
+    ensureSimpleKeyframeTypesPersisted();
     m_service.clear(qUtf8Printable(name));
     emit changed(name.toUtf8().constData());
 }
@@ -1053,12 +1233,25 @@ void QmlFilter::preset(const QString &name)
                 if (Util::convertDecimalPoints(value, decimalPoint))
                     properties->set(qUtf8Printable(name), qUtf8Printable(value));
             }
+            if (!properties->property_exists(kShotcutAnimInTypeProperty))
+                m_service.clear(kShotcutAnimInTypeProperty);
+            if (!properties->property_exists(kShotcutAnimOutTypeProperty))
+                m_service.clear(kShotcutAnimOutTypeProperty);
             m_service.inherit(*properties);
         }
     } else {
         // Load from legacy preset file
+        m_service.clear(kShotcutAnimInTypeProperty);
+        m_service.clear(kShotcutAnimOutTypeProperty);
         m_service.load(qUtf8Printable(fileName));
     }
+
+    if (!m_service.property_exists(kShotcutAnimInTypeProperty))
+        m_service.set(kShotcutAnimInTypeProperty, animateInType());
+    if (!m_service.property_exists(kShotcutAnimOutTypeProperty))
+        m_service.set(kShotcutAnimOutTypeProperty, animateOutType());
+    updateUndoCommand(kShotcutAnimInTypeProperty);
+    updateUndoCommand(kShotcutAnimOutTypeProperty);
 
     emit changed();
 }
@@ -1071,17 +1264,7 @@ QString QmlFilter::objectNameOrService()
 
 int QmlFilter::keyframeIndex(Mlt::Animation &animation, int position)
 {
-    int result = -1;
-    if (animation.is_valid()) {
-        for (int i = 0; i < animation.key_count() && result == -1; i++) {
-            int frame = animation.key_get_frame(i);
-            if (frame == position)
-                result = i;
-            else if (frame > position)
-                break;
-        }
-    }
-    return result;
+    return SimpleKeyframeEasing::keyframeIndexAt(animation, position);
 }
 
 // Returns properties for reading the value at position. Normally this wraps
@@ -1126,6 +1309,12 @@ void QmlFilter::startUndoTracking()
     }
     if (!m_previousState.property_exists(kShotcutAnimOutProperty)) {
         m_previousState.set(kShotcutAnimOutProperty, 0);
+    }
+    if (!m_previousState.property_exists(kShotcutAnimInTypeProperty)) {
+        m_previousState.set(kShotcutAnimInTypeProperty, animateInType());
+    }
+    if (!m_previousState.property_exists(kShotcutAnimOutTypeProperty)) {
+        m_previousState.set(kShotcutAnimOutTypeProperty, animateOutType());
     }
 }
 
@@ -1265,6 +1454,18 @@ mlt_keyframe_type QmlFilter::getKeyframeType(Mlt::Animation &animation,
                                              int position,
                                              mlt_keyframe_type defaultType)
 {
+    if (defaultType < 0 && m_service.is_valid()) {
+        const int animIn = animateIn();
+        const int animOut = animateOut();
+        if (animIn > 0 || animOut > 0) {
+            return SimpleKeyframeEasing::resolveForPosition(position,
+                                                            duration(),
+                                                            animIn,
+                                                            animOut,
+                                                            animateInType(),
+                                                            animateOutType());
+        }
+    }
     mlt_keyframe_type result = mlt_keyframe_linear;
     if (animation.is_valid()) {
         mlt_keyframe_type existingType = defaultType;
@@ -1278,6 +1479,8 @@ mlt_keyframe_type QmlFilter::getKeyframeType(Mlt::Animation &animation,
         }
         if (existingType >= 0)
             result = existingType;
+    } else if (defaultType >= 0) {
+        result = defaultType;
     }
     return result;
 }
@@ -1301,8 +1504,15 @@ int QmlFilter::getKeyFrameType(const QString &name, int keyIndex)
 
 void QmlFilter::setKeyFrameType(const QString &name, int keyIndex, int type)
 {
+    if (!SimpleKeyframeEasing::isValidType(type))
+        return;
     Mlt::Animation animation = getAnimation(name);
+    if (!animation.is_valid() || keyIndex < 0 || keyIndex >= animation.key_count())
+        return;
     animation.key_set_type(keyIndex, (mlt_keyframe_type) type);
+    m_service.get(qUtf8Printable(name));
+    updateUndoCommand(name);
+    emit changed(name);
 }
 
 /*!
@@ -1411,11 +1621,23 @@ void QmlFilter::pasteParameters(const QStringList &propertyNames)
     }
     auto isChanged = false;
     for (const auto &name : propertyNames) {
-        if (producer.property_exists(name.toUtf8().constData())) {
-            LOG_DEBUG() << name << "=" << producer.get(name.toUtf8().constData());
-            m_service.pass_property(producer, name.toUtf8().constData());
+        const auto nameUtf8 = name.toUtf8();
+        if (producer.property_exists(nameUtf8.constData())) {
+            LOG_DEBUG() << name << "=" << producer.get(nameUtf8.constData());
+            m_service.pass_property(producer, nameUtf8.constData());
             isChanged = true;
             emit changed(name);
+        } else {
+            const auto altName = name.startsWith(QLatin1String("av."))
+                                     ? name.mid(3)
+                                     : QStringLiteral("av.").append(name);
+            const auto altNameUtf8 = altName.toUtf8();
+            if (producer.property_exists(altNameUtf8.constData())) {
+                LOG_DEBUG() << altName << "=" << producer.get(altNameUtf8.constData());
+                m_service.set_string(nameUtf8.constData(), producer.get(altNameUtf8.constData()));
+                isChanged = true;
+                emit changed(name);
+            }
         }
     }
     if (isChanged)
@@ -1543,8 +1765,11 @@ void AnalyzeDelegate::onAnalyzeFinished(AbstractJob *job, bool isSuccess)
 {
     QString fileName = job->objectName();
 
-    if (isSuccess) {
-        QString results = resultsFromXml(fileName);
+    QString error;
+    if (isSuccess && job->status() != "canceled") {
+        QString results = resultsFromXml(fileName, error);
+        if (!error.isEmpty())
+            results.clear();
         if (!results.isEmpty()) {
             // look for filters by UUID in each pending export job.
             foreach (AbstractJob *job, JOBS.jobs()) {
@@ -1574,26 +1799,46 @@ void AnalyzeDelegate::onAnalyzeFinished(AbstractJob *job, bool isSuccess)
                     updateFilter(filter, results);
             }
             emit MAIN.filterController()->attachedModel()->changed();
+            job->setProperty("analysisState", "applied");
         }
-    } else if (!job->property("filename").isNull()) {
-        QFile file(job->property("filename").toString());
-        if (file.exists() && file.size() == 0)
-            file.remove();
+    } else {
+        job->setProperty("analysisState", job->status() == "canceled" ? "canceled" : "failed");
+        if (job->status() != "canceled")
+            error = job->failureMessage().isEmpty() ? tr("Filter analysis process failed.")
+                                                    : job->failureMessage();
+        const auto filename = job->property("analysisFilename").isValid()
+                                  ? job->property("analysisFilename").toString()
+                                  : job->property("filename").toString();
+        QFile file(filename);
+        if (!filename.isEmpty() && file.exists() && file.size() == 0 && !file.remove())
+            LOG_WARNING() << "Cannot remove empty analysis output:" << file.errorString();
+    }
+    if (!error.isEmpty()) {
+        job->setProperty("analysisState", "failed");
+        job->setProperty("analysisError", error);
+        job->appendToLog(error);
+        LOG_WARNING() << error;
     }
     QFile::remove(fileName);
     deleteLater();
 }
 
-QString AnalyzeDelegate::resultsFromXml(const QString &fileName)
+QString AnalyzeDelegate::resultsFromXml(const QString &fileName, QString &error)
 {
     // parse the xml
+    error.clear();
     QFile file(fileName);
     if (!file.open(QIODevice::ReadOnly)) {
-        LOG_ERROR() << "Failed to open job XML for reading" << fileName;
-        return QString();
+        error = tr("Cannot read analysis results: %1").arg(file.errorString());
+        return {};
     }
     QDomDocument dom(fileName);
-    dom.setContent(&file);
+    QString parseError;
+    const bool parsed = dom.setContent(&file, &parseError);
+    if (!parsed) {
+        error = tr("Invalid analysis results XML: %1").arg(parseError);
+        return {};
+    }
     file.close();
 
     QDomNodeList filters = dom.elementsByTagName("filter");
@@ -1613,14 +1858,16 @@ QString AnalyzeDelegate::resultsFromXml(const QString &fileName)
         if (found) {
             for (int j = 0; j < properties.size(); j++) {
                 QDomNode propertyNode = properties.at(j);
-                if (propertyNode.attributes().namedItem("name").toAttr().value() == "results") {
+                if (propertyNode.attributes().namedItem("name").toAttr().value() == "results"
+                    && !propertyNode.toElement().text().isEmpty()) {
                     return propertyNode.toElement().text();
                 }
             }
             break;
         }
     }
-    return QString();
+    error = tr("The analysis job produced no results for this filter.");
+    return {};
 }
 
 void AnalyzeDelegate::updateFilter(Mlt::Filter &filter, const QString &results)
